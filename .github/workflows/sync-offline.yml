@@ -1,0 +1,50 @@
+name: Sync offline branch
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '23 * * * *'
+permissions:
+  contents: write
+concurrency:
+  group: horizon-offline-sync
+  cancel-in-progress: false
+jobs:
+  sync:
+    if: github.repository == 'xrettle/horizon'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: offline
+          fetch-depth: 0
+      - name: Merge upstream and apply offline patch if needed
+        id: candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          old=$(git rev-parse HEAD)
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git fetch --no-tags https://github.com/horizon-rust/horizon.git main
+          git merge --no-edit FETCH_HEAD
+          patch=e7c34bcef8383d2c5cfe7d1f3dc18dc7e0448f64
+          if [[ -z $(git log --format=%H --fixed-strings --grep="cherry picked from commit $patch" -n 1) ]]; then
+            git fetch --no-tags https://github.com/Xenthirk/horizon-offline.git "$patch"
+            git cherry-pick -x "$patch"
+          fi
+          if [[ $(git rev-parse HEAD) != "$old" ]]; then
+            echo 'changed=true' >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install launcher build dependencies
+        if: steps.candidate.outputs.changed == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config clang cmake libasound2-dev libudev-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libxcb1-dev libxcb-randr0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-xkb-dev libfontconfig1-dev libfreetype-dev libssl-dev libdbus-1-dev libvulkan-dev
+          rustup toolchain install stable --profile minimal
+      - name: Build candidate launcher
+        if: steps.candidate.outputs.changed == 'true'
+        run: cargo +stable build --locked --manifest-path launcher/Cargo.toml
+      - name: Publish checked candidate to offline
+        if: steps.candidate.outputs.changed == 'true'
+        run: git push origin HEAD:refs/heads/offline
