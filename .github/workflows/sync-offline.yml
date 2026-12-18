@@ -7,6 +7,8 @@ on:
     branches: [main]
     paths:
       - '.github/workflows/sync-offline.yml'
+      - 'launcher/src/offline.rs'
+      - 'tools/ci/apply_offline_hooks.py'
 permissions:
   contents: write
   actions: write
