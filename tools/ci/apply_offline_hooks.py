@@ -280,6 +280,20 @@ pub const BMCLAPI_REWRITES: &[(&str, &str)] = &[
         errors,
     )
 
+    for test_fn in (
+        "the_cli_refuses_to_play_without_an_owner",
+        "prepare_download_explains_the_sign_in_requirement",
+        "the_mcp_server_refuses_to_play_without_an_owner",
+    ):
+        apply_or_check_hook(
+            "launcher/tests/owner_gate.rs",
+            f'#[ignore = "offline fork removes the Microsoft account gate ({test_fn})"]',
+            rf"(#\[test\]\s*fn {test_fn})",
+            rf'#[ignore = "offline fork removes the Microsoft account gate ({test_fn})"]\n\1',
+            apply,
+            errors,
+        )
+
     if errors:
         for err in errors:
             print(f"ERROR: {err}", file=sys.stderr)
