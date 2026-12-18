@@ -1,0 +1,293 @@
+name: Offline launcher release
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Optional explicit tag (e.g. launcher@0.2.111)
+        type: string
+        default: ''
+permissions:
+  contents: read
+concurrency:
+  group: offline-launcher-release
+  cancel-in-progress: false
+
+env:
+  HORIZON_TELEMETRY_URL: "off"
+
+jobs:
+  decide:
+    if: github.repository == 'xrettle/horizon'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      version: ${{ steps.tag.outputs.version }}
+      head: ${{ steps.tag.outputs.head }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - id: tag
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EXPLICIT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          python3 tools/ci/apply_offline_hooks.py --check
+          head=$(git rev-parse HEAD)
+          tag=$(python3 - <<'PY'
+          import json, os, re, subprocess
+
+          explicit = os.environ.get("EXPLICIT_TAG", "").strip()
+          if explicit:
+              print(explicit)
+              raise SystemExit(0)
+
+          line_path = ".github/release-line.txt"
+          major, minor = (0, 2)
+          if os.path.isfile(line_path):
+              m = re.fullmatch(r"(\d+)\.(\d+)", open(line_path).read().strip())
+              if m:
+                  major, minor = int(m.group(1)), int(m.group(2))
+
+          tags = subprocess.check_output(["git", "tag", "--list", "launcher@*"], text=True).split()
+          rel_json = subprocess.check_output(
+              ["gh", "release", "list", "--repo", os.environ["GH_REPO"], "--limit", "200", "--json", "tagName"],
+              text=True,
+          )
+          for entry in json.loads(rel_json):
+              tags.append(entry["tagName"])
+
+          patches = []
+          pat = re.compile(rf"^launcher@{major}\.{minor}\.(\d+)$")
+          for t in tags:
+              m = pat.match(t.strip())
+              if m:
+                  patches.append(int(m.group(1)))
+          next_patch = (max(patches) + 1) if patches else 0
+          print(f"launcher@{major}.{minor}.{next_patch}")
+          PY
+          )
+          version=${tag#launcher@}
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "head=$head" >> "$GITHUB_OUTPUT"
+          echo "### Releasing $tag at ${head:0:9}" >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    needs: decide
+    name: build ${{ matrix.name }}
+    continue-on-error: ${{ matrix.name == 'windows-arm64' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux
+            os: ubuntu-22.04
+            asset: horizon-launcher-linux-x86_64.tar.gz
+            binary: horizon-launcher
+          - name: macos
+            os: macos-15
+            asset: horizon-launcher-macos-arm64.zip
+            binary: horizon-launcher
+            mac_arch: arm64
+          - name: macos-x64
+            os: macos-15
+            target: x86_64-apple-darwin
+            asset: horizon-launcher-macos-x64.zip
+            binary: horizon-launcher
+            mac_arch: x64
+          - name: windows
+            os: windows-latest
+            asset: horizon-launcher-windows-x64.zip
+            binary: horizon-launcher.exe
+            pe_arch: x64
+            setup_asset: horizon-launcher-setup.exe
+            rustflags: -C target-feature=+crt-static
+          - name: windows-arm64
+            os: windows-11-vs2026-arm
+            target: aarch64-pc-windows-msvc
+            asset: horizon-launcher-windows-arm64.zip
+            binary: horizon-launcher.exe
+            pe_arch: arm64
+            setup_asset: horizon-launcher-setup-arm64.exe
+            rustflags: -C target-feature=+crt-static
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      RUSTFLAGS: ${{ matrix.rustflags }}
+      BIN: ${{ matrix.target && format('target/{0}/release', matrix.target) || 'target/release' }}
+      HORIZON_LAUNCHER_VERSION: ${{ needs.decide.outputs.version }}
+      HORIZON_LAUNCHER_TAG: ${{ needs.decide.outputs.tag }}
+    defaults:
+      run:
+        working-directory: launcher
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ needs.decide.outputs.head }}
+          persist-credentials: false
+          clean: true
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target || '' }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: launcher
+          shared-key: offline-launcher-${{ matrix.name }}
+      - name: Linux libraries GPUI and gilrs link to
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libfontconfig-dev libvulkan-dev libasound2-dev libudev-dev patchelf
+      - name: Metal shaders compiled now, or at run time without the Metal toolchain
+        if: runner.os == 'macOS'
+        run: |
+          if ! xcrun metal --version > /dev/null 2>&1; then
+            echo "::notice::No Metal toolchain on this runner: GPUI compiles its shaders at run time"
+            echo "LAUNCHER_FEATURES=gpui_platform/runtime_shaders" >> "$GITHUB_ENV"
+          fi
+      - name: Test launcher in a scratch home
+        run: |
+          set -euo pipefail
+          scratch=$(python3 - <<'PY'
+          import os, tempfile
+          base = os.path.realpath(tempfile.gettempdir())
+          if os.name == "nt" and (not base.isascii() or " " in base):
+              public = os.environ.get("ProgramData", "")
+              base = public if os.path.isabs(public) and public.isascii() and " " not in public else r"C:\ProgramData"
+          print(tempfile.mkdtemp(prefix="horizon-launcher-tests-", dir=base).replace("\\", "/"))
+          PY
+          )
+          trap 'rm -rf "$scratch"' EXIT
+          export HORIZON_LAUNCHER_HOME="$scratch/launcher"
+          export HORIZON_HOME="$scratch/game"
+          export HORIZON_LAUNCHER_LOCATION_FILE="$scratch/location.json"
+          export XDG_DATA_HOME="$scratch/data"
+          export XDG_CONFIG_HOME="$scratch/config"
+          export HORIZON_LAUNCHER_TRASH="$scratch/trash"
+          export HORIZON_LAUNCHER_CLIPBOARD="$scratch/clipboard"
+          export HORIZON_LAUNCHER_DESKTOP="$scratch/desktop"
+          export HORIZON_LAUNCHER_NO_SELF_UPDATE=1 HORIZON_NO_AUDIO=1
+          cargo test --release --locked ${{ matrix.target && format('--target {0}', matrix.target) || '' }} ${LAUNCHER_FEATURES:+--features "$LAUNCHER_FEATURES"}
+      - name: Build launcher
+        run: cargo build --release --locked ${{ matrix.target && format('--target {0}', matrix.target) || '' }} ${LAUNCHER_FEATURES:+--features "$LAUNCHER_FEATURES"}
+      - name: Verify Windows executable architecture
+        if: runner.os == 'Windows'
+        run: python ../tools/check_pe_arch.py "${{ matrix.pe_arch }}" "$BIN/${{ matrix.binary }}"
+      - name: Verify version output
+        run: |
+          out=$("$BIN/${{ matrix.binary }}" --version)
+          echo "$out"
+          [[ "$out" == "horizon-launcher ${{ needs.decide.outputs.version }}" ]]
+      - name: Only system libraries
+        run: |
+          file="$BIN/${{ matrix.binary }}"
+          case "$RUNNER_OS" in
+            Windows) python ../tools/check_imports.py "$file" ;;
+            macOS) others=$(otool -L "$file" | tail -n +2 | awk '{print $1}' | grep -v -E '^(/usr/lib/|/System/Library/)' || true)
+                   [[ -z "$others" ]] || { echo "::error::links $others"; exit 1; } ;;
+          esac
+      - name: Smoke test
+        env:
+          HORIZON_LAUNCHER_NO_SELF_UPDATE: '1'
+          HORIZON_GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          export HORIZON_LAUNCHER_HOME="${RUNNER_TEMP//\\//}/horizon-launcher-smoke"
+          export HORIZON_HOME="$HORIZON_LAUNCHER_HOME/game"
+          rm -rf "$HORIZON_LAUNCHER_HOME"
+          launcher="$PWD/$BIN/${{ matrix.binary }}"
+          retry() { for i in 1 2 3 4; do "$@" && return 0; sleep $((i * 15)); done; return 1; }
+          retry "$launcher" versions
+          "$launcher" links --json
+          rm -rf "$HORIZON_LAUNCHER_HOME"
+      - name: Package
+        run: |
+          rm -rf dist out && mkdir -p out
+          version=${{ needs.decide.outputs.version }}
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            python3 -m venv "$RUNNER_TEMP/dmg" && "$RUNNER_TEMP/dmg/bin/pip" install --quiet dmgbuild==1.6.5
+            DMGBUILD="$RUNNER_TEMP/dmg/bin/dmgbuild" ../packaging/macos/package.sh "$BIN/${{ matrix.binary }}" "$version" out ${{ matrix.mac_arch }}
+            rm -rf out/Horizon.app
+          else
+            if [[ "$RUNNER_OS" == "Linux" ]]; then
+              ../packaging/linux/appimage.sh "$BIN/${{ matrix.binary }}" "$version" out
+            fi
+            mkdir -p dist
+            cp "$BIN/${{ matrix.binary }}" dist/
+            if [[ "${{ matrix.asset }}" == *.tar.gz ]]; then
+              (cd dist && tar czf ../out/${{ matrix.asset }} ${{ matrix.binary }})
+            else
+              (cd dist && 7z a ../out/${{ matrix.asset }} ${{ matrix.binary }})
+            fi
+          fi
+          ls -l out
+      - name: Setup exe (Windows)
+        if: runner.os == 'Windows'
+        run: cp "$BIN/${{ matrix.binary }}" "out/${{ matrix.setup_asset }}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ${{ matrix.asset }}
+          path: launcher/out/*
+          retention-days: 3
+
+  publish:
+    needs: [decide, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          sparse-checkout: tools/ci/sign_release.sh
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          path: dist
+          pattern: horizon-launcher-*
+          merge-multiple: true
+      - name: Generate and verify checksums
+        env:
+          TAG: ${{ needs.decide.outputs.tag }}
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+          RELEASE_SIGNING_KEY_NEXT: ${{ secrets.RELEASE_SIGNING_KEY_NEXT }}
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum -- horizon-launcher-* > SHA256SUMS && sha256sum -c SHA256SUMS)
+          if [[ -n "${RELEASE_SIGNING_KEY:-}" || -n "${RELEASE_SIGNING_KEY_NEXT:-}" ]]; then
+            bash tools/ci/sign_release.sh "$TAG" dist/horizon-launcher-*
+          fi
+          ls -la dist
+      - name: Publish ${{ needs.decide.outputs.tag }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.decide.outputs.tag }}
+          VERSION: ${{ needs.decide.outputs.version }}
+          HEAD: ${{ needs.decide.outputs.head }}
+        run: |
+          set -euo pipefail
+          sig=()
+          [[ -f dist/SHA256SUMS.sig ]] && sig=(dist/SHA256SUMS.sig)
+          python3 - <<'PY' > notes.md
+          import os
+          version = os.environ["VERSION"]
+          head = os.environ["HEAD"][:9]
+          repo = os.environ["GH_REPO"]
+          print(f"Offline-enabled Horizon Launcher **{version}** synced with upstream `horizon-rust/horizon` (`{head}`).\n")
+          print("- **No Microsoft account required** to download, prepare, or play offline.")
+          print(f"- **Auto-updates**: game updates (`nightly`) follow official Horizon; launcher updates stay on this offline fork (`{repo}`).")
+          PY
+          gh release create "$TAG" --target "$HEAD" \
+            --title "Horizon launcher $VERSION (Offline)" \
+            --notes-file notes.md \
+            --latest=false \
+            dist/horizon-launcher-* dist/SHA256SUMS "${sig[@]}"
