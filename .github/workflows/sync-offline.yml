@@ -134,7 +134,12 @@ jobs:
           export HORIZON_LAUNCHER_TRASH="$scratch/trash"
           export HORIZON_LAUNCHER_CLIPBOARD="$scratch/clipboard"
           export HORIZON_LAUNCHER_DESKTOP="$scratch/desktop"
-          cargo test --release --locked --manifest-path launcher/Cargo.toml
+          if ! cargo test --release --locked --manifest-path launcher/Cargo.toml 2>&1 | tee "$scratch/test.log"; then
+            grep -E '^test .* FAILED|^error(\[E[0-9]+\])?:' "$scratch/test.log" | head -n 30 | while IFS= read -r line; do
+              echo "::error::${line}"
+            done
+            exit 101
+          fi
           cargo build --release --locked --manifest-path launcher/Cargo.toml
 
       - name: Push updated main and offline branches
