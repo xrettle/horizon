@@ -3,48 +3,153 @@ on:
   workflow_dispatch:
   schedule:
     - cron: '23 * * * *'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/sync-offline.yml'
 permissions:
   contents: write
+  actions: write
 concurrency:
   group: horizon-offline-sync
   cancel-in-progress: false
+
 jobs:
   sync:
     if: github.repository == 'xrettle/horizon'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: offline
+          ref: main
           fetch-depth: 0
-      - name: Merge upstream and apply offline patch if needed
-        id: candidate
+      - name: Merge upstream and preserve offline fixes
+        id: sync
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           old=$(git rev-parse HEAD)
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+
           git fetch --no-tags https://github.com/horizon-rust/horizon.git main
-          git merge --no-edit FETCH_HEAD
-          patch=e7c34bcef8383d2c5cfe7d1f3dc18dc7e0448f64
-          if [[ -z $(git log --format=%H --fixed-strings --grep="cherry picked from commit $patch" -n 1) ]]; then
-            git fetch --no-tags https://github.com/Xenthirk/horizon-offline.git "$patch"
-            git cherry-pick -x "$patch"
+          upstream=$(git rev-parse FETCH_HEAD)
+
+          if ! git merge-base --is-ancestor "$upstream" HEAD; then
+            if ! git merge --no-edit "$upstream"; then
+              conflicts=$(git diff --name-only --diff-filter=U)
+              echo "Resolving merge conflicts cleanly with upstream + offline hooks:"
+              echo "$conflicts"
+              for f in $conflicts; do
+                if git cat-file -e "$upstream:$f" 2>/dev/null; then
+                  git checkout "$upstream" -- "$f"
+                else
+                  git rm -f -- "$f"
+                fi
+              done
+              python3 tools/ci/apply_offline_hooks.py --apply
+              git add -A
+              git commit --no-edit
+            fi
           fi
+
+          python3 tools/ci/apply_offline_hooks.py --apply
+          if [[ -n $(git status --porcelain) ]]; then
+            git add -A
+            git commit -m "Apply offline launcher hooks"
+          fi
+          python3 tools/ci/apply_offline_hooks.py --check
+
+          changed=false
           if [[ $(git rev-parse HEAD) != "$old" ]]; then
-            echo 'changed=true' >> "$GITHUB_OUTPUT"
+            changed=true
           fi
+
+          sync_offline=false
+          remote_offline=$(git ls-remote origin refs/heads/offline | awk '{print $1}' || true)
+          if [[ "$remote_offline" != "$(git rev-parse HEAD)" ]]; then
+            sync_offline=true
+          fi
+
+          needs_release=false
+          latest_tag=$(gh release list --repo "$GH_REPO" --limit 50 --json tagName \
+            --jq '[.[] | select(.tagName | startswith("launcher@"))][0].tagName // ""')
+          if [[ -z "$latest_tag" ]]; then
+            needs_release=true
+          else
+            git fetch --quiet origin "refs/tags/$latest_tag:refs/tags/$latest_tag" || true
+            if git rev-parse -q --verify "refs/tags/$latest_tag" >/dev/null; then
+              changed_launcher=$(git diff --name-only "refs/tags/$latest_tag" HEAD -- \
+                launcher/ crates/horizon-addresses/ crates/horizon-release-sign/ crates/horizon-platform/ \
+                packaging/icons/ packaging/linux/ packaging/macos/ .github/workflows/offline-release.yml || true)
+              if [[ -n "$changed_launcher" ]]; then
+                needs_release=true
+              fi
+            fi
+          fi
+
+          echo "changed=$changed" >> "$GITHUB_OUTPUT"
+          echo "sync_offline=$sync_offline" >> "$GITHUB_OUTPUT"
+          echo "needs_release=$needs_release" >> "$GITHUB_OUTPUT"
+          echo "### Sync result: changed=$changed, sync_offline=$sync_offline, needs_release=$needs_release (latest_tag=${latest_tag:-none})" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        if: steps.sync.outputs.changed == 'true' || steps.sync.outputs.needs_release == 'true'
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        if: steps.sync.outputs.changed == 'true' || steps.sync.outputs.needs_release == 'true'
+        with:
+          workspaces: launcher
+          shared-key: launcher-sync
+
       - name: Install launcher build dependencies
-        if: steps.candidate.outputs.changed == 'true'
+        if: steps.sync.outputs.changed == 'true' || steps.sync.outputs.needs_release == 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential pkg-config clang cmake libasound2-dev libudev-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libxcb1-dev libxcb-randr0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-xkb-dev libfontconfig1-dev libfreetype-dev libssl-dev libdbus-1-dev libvulkan-dev
-          rustup toolchain install stable --profile minimal
-      - name: Build candidate launcher
-        if: steps.candidate.outputs.changed == 'true'
-        run: cargo +stable build --locked --manifest-path launcher/Cargo.toml
-      - name: Publish checked candidate to offline
-        if: steps.candidate.outputs.changed == 'true'
-        run: git push origin HEAD:refs/heads/offline
+
+      - name: Test and build candidate launcher
+        if: steps.sync.outputs.changed == 'true' || steps.sync.outputs.needs_release == 'true'
+        env:
+          HORIZON_TELEMETRY_URL: 'off'
+          HORIZON_LAUNCHER_NO_SELF_UPDATE: '1'
+          HORIZON_NO_AUDIO: '1'
+        run: |
+          set -euo pipefail
+          scratch=$(mktemp -d)
+          trap 'rm -rf "$scratch"' EXIT
+          export HORIZON_LAUNCHER_HOME="$scratch/launcher"
+          export HORIZON_HOME="$scratch/game"
+          export HORIZON_LAUNCHER_LOCATION_FILE="$scratch/location.json"
+          export XDG_DATA_HOME="$scratch/data"
+          export XDG_CONFIG_HOME="$scratch/config"
+          export HORIZON_LAUNCHER_TRASH="$scratch/trash"
+          export HORIZON_LAUNCHER_CLIPBOARD="$scratch/clipboard"
+          export HORIZON_LAUNCHER_DESKTOP="$scratch/desktop"
+          cargo test --release --locked --manifest-path launcher/Cargo.toml
+          cargo build --release --locked --manifest-path launcher/Cargo.toml
+
+      - name: Push updated main and offline branches
+        if: steps.sync.outputs.changed == 'true' || steps.sync.outputs.sync_offline == 'true'
+        run: |
+          git push origin HEAD:refs/heads/main
+          git fetch origin refs/heads/offline:refs/remotes/origin/offline || true
+          if git rev-parse -q --verify refs/remotes/origin/offline >/dev/null; then
+            git push --force-with-lease=refs/heads/offline:refs/remotes/origin/offline origin HEAD:refs/heads/offline
+          else
+            git push origin HEAD:refs/heads/offline
+          fi
+
+      - name: Trigger offline launcher release
+        if: steps.sync.outputs.needs_release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh workflow run offline-release.yml --repo "$GH_REPO" --ref main
