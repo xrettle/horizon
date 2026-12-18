@@ -37,11 +37,7 @@ pub fn show_owner_gate(_owner: Option<bool>) -> bool {
 /// Fallback session when no owning Microsoft account is signed in: launches `horizon-client`
 /// without `--session-file` so it runs cleanly in offline mode.
 pub fn offline_game_session() -> account::GameSession {
-    account::GameSession {
-        file: None,
-        offline: None,
-        env: Vec::new(),
-    }
+    account::GameSession::default()
 }
 
 /// Generates a vanilla v3 offline UUID string for `username` (`OfflinePlayer:<username>`).
