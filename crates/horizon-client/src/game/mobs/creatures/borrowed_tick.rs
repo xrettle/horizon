@@ -36,6 +36,11 @@ fn route_player_events(
             player,
             ..
         }
+        | MobEvent::PiglinAngerTarget {
+            target: Who::Player,
+            player,
+            ..
+        }
         | MobEvent::SetTarget {
             target: Who::Player,
             player,
@@ -708,6 +713,10 @@ impl Game<'_> {
                     };
                     // The pass's views of every player, starting with this mob's
                     // own; a resumed tick keeps the player a goal switched it to.
+                    // The pass builds them whenever the level holds two players
+                    // or more, which also carries a mob leashed to a mob holder:
+                    // its holder's known movement is the holder's rider's, who
+                    // need not be the player this tick lent.
                     let tick_selection = match (&selection, active_identity) {
                         (Some(selection), Some((_, entity_id)))
                             if selection.reset(entity_id, pinned) =>
@@ -925,8 +934,17 @@ impl Game<'_> {
                         spare = w.player.map(|v| std::mem::replace(&mut guests[k].1, v));
                     }
                     // A killed mob's body is removed: its effects that act on
-                    // death run (`LivingEntity.remove` with KILLED).
-                    if !kept && !m.alive() && !m.removed && !m.extra.effects.is_empty() {
+                    // death run (`LivingEntity.remove` with KILLED). A sulfur
+                    // cube whose fuse ran out is discarded the same tick
+                    // (`removed`), which vanilla still runs through
+                    // `triggerOnDeathMobEffects(KILLED)` and `dropLeash`
+                    // before the discard, so it joins the corpses with its
+                    // effects or its lead.
+                    if !kept
+                        && ((!m.alive() && !m.removed && !m.extra.effects.is_empty())
+                            || (m.extra.fuse_discarded
+                                && (!m.extra.effects.is_empty() || m.extra.leash.is_some())))
+                    {
                         corpses.push(m.clone());
                     }
                     horizon_client::mobs::take_mob_pushes(&mut events, from, &mut pushes);
@@ -1404,6 +1422,33 @@ mod hoglin_routing_tests {
             }];
             route_player_events(&mut events, 0, seen_guest, &[], &mut Vec::new(), 9000);
             assert!(matches!(events[0], MobEvent::HoglinAttackTarget {
+                player, ..
+            } if player == expected));
+        }
+    }
+
+    #[test]
+    fn piglin_anger_broadcast_keeps_source_player_connection() {
+        for (seen_guest, tag, expected) in [
+            (Some(12), None, Some(12)),
+            (None, None, None),
+            (Some(12), Some(Some(13)), Some(13)),
+            (Some(12), Some(None), None),
+        ] {
+            let event = MobEvent::PiglinAngerTarget {
+                mob: 9001,
+                target: Who::Player,
+                player: None,
+            };
+            let mut events = vec![match tag {
+                Some(conn) => MobEvent::ForPlayer {
+                    conn,
+                    event: Box::new(event),
+                },
+                None => event,
+            }];
+            route_player_events(&mut events, 0, seen_guest, &[], &mut Vec::new(), 9000);
+            assert!(matches!(events[0], MobEvent::PiglinAngerTarget {
                 player, ..
             } if player == expected));
         }

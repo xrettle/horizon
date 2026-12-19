@@ -325,7 +325,7 @@ impl Launcher {
                     ],
                 ),
                 // Signed out, the button says "Sign in to play": the line says the same.
-                None if self.owner == Some(false)
+                None if horizon_launcher::offline::show_owner_gate(self.owner)
                     && !horizon_launcher::developer_offline::selected() =>
                 {
                     tr("You haven't played this one yet. Sign in to start.").into()
@@ -735,11 +735,7 @@ impl Launcher {
                 )
             }
             None => {
-                let owner = if horizon_launcher::developer_offline::selected() {
-                    Some(true)
-                } else {
-                    self.owner
-                };
+                let owner = horizon_launcher::offline::effective_owner(self.owner);
                 // `HORIZON_LAUNCHER_PREVIEW_OWNER=1`: Play as for an owner with the game's files
                 // ready, to drive Build and play in debug builds without a sign-in.
                 let preview = cfg!(debug_assertions)

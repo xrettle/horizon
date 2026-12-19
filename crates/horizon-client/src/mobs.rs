@@ -71,7 +71,8 @@ pub use mob_slot::MobSlot;
 mod push;
 mod type_attributes;
 pub use neutral_anger::{
-    adopt_anger_end, anger_left, persistent_anger, resume_anger, settle_anger_end,
+    adopt_anger_end, anger_left, finish_load_anger, persistent_anger, resume_anger,
+    settle_anger_end,
 };
 mod hit_attempt;
 mod knockback;
@@ -257,6 +258,11 @@ pub struct MobType {
     pub armor_toughness: f32,
     pub knockback_resistance: f64,
     pub jump_strength: f64,
+    /// The type's `spawn_reinforcements` default, as its attribute row gives
+    /// it (0 where the row has none): the value a fresh mob's cached
+    /// attribute starts from, read here instead of hashing into
+    /// [`Self::attributes`] on every construction.
+    pub spawn_reinforcements: f64,
     /// Every default attribute value of the type (`entity-types.json`).
     pub attributes: Arc<HashMap<String, f64>>,
     /// Item defaults used when loading inventory-bearing mobs before a Game exists.
@@ -568,6 +574,10 @@ impl MobTypes {
                     armor_toughness: fields.armor_toughness,
                     knockback_resistance: fields.knockback_resistance,
                     jump_strength: fields.jump_strength,
+                    spawn_reinforcements: defaults
+                        .get("minecraft:spawn_reinforcements")
+                        .copied()
+                        .unwrap_or(0.0),
                     attributes: Arc::new(defaults.clone()),
                     gravity: fields.gravity,
                     safe_fall_distance: fields.safe_fall_distance,
@@ -1316,6 +1326,12 @@ pub struct Extra {
     /// anger ends at, -1 when the mob is calm. The save keeps it, so the
     /// anger goes on while the chunk is unloaded.
     pub anger_end: i64,
+    /// A legacy `AngerTime` read from a save: ticks of anger left, not yet
+    /// turned into the absolute `anger_end`
+    /// (`NeutralMob.setTimeToRemainAngry` adds it to the level's game time).
+    /// Loading has no clock, so `neutral_anger::finish_load_anger` (at admission
+    /// and `/data` merge, else the first tick) settles it once known.
+    pub anger_time: Option<i64>,
     /// Countdown and age when `anger_end` was last settled (`neutral_anger`).
     pub anger_stamp: Option<(i32, u32)>,
     /// `NeutralMob.getPersistentAngerTarget`: the entity the mob is angry
@@ -1412,6 +1428,12 @@ pub struct Extra {
     /// `NEAREST_REPELLENT`: the nearest repelling block a hoglin or piglin
     /// sensed, looked up every 20 ticks.
     pub repellent: Option<[i32; 3]>,
+    /// `SulfurCube.tickFuse` reached fuse 0 this tick: the cube was
+    /// discarded (`discard()`), not killed, so no loot or death corpse
+    /// follows, but its on-death mob effects and dropped lead still run
+    /// through the corpses pass (`triggerOnDeathMobEffects(KILLED)` and
+    /// `dropLeash()` before the discard).
+    pub fuse_discarded: bool,
     pub vector: [f64; 3],
     /// Active status effects: (effect id, ticks left, amplifier).
     pub effects: Vec<StoredEffect>,
@@ -1584,7 +1606,7 @@ impl Extra {
     }
     /// Wears a plain body item of this id.
     pub fn set_body(&mut self, item: Option<Arc<str>>) {
-        self.set_body_stack(item.map(|id| crate::items::ItemStack::new(&id, 1)));
+        self.set_body_stack(item.map(|id| crate::items::ItemStack::new_arc(id, 1)));
     }
     /// The durability the body armour has lost.
     pub fn body_damage(&self) -> i32 {
@@ -1621,7 +1643,7 @@ impl Extra {
     }
     /// Puts one plain item of this id in `slot`.
     pub fn set_slot_id(&mut self, slot: usize, item: Option<Arc<str>>) {
-        self.set_slot_stack(slot, item.map(|id| crate::items::ItemStack::new(&id, 1)));
+        self.set_slot_stack(slot, item.map(|id| crate::items::ItemStack::new_arc(id, 1)));
     }
     pub fn main_hand_id(&self) -> Option<&str> {
         self.slot_id(horizon_items::equipment::MAINHAND)
@@ -1726,6 +1748,7 @@ pub struct Mob {
     pub previous_head_pitch: f32,
     pub on_ground: bool,
     pub horizontal_collision: bool,
+    pub vertical_collision: bool,
     pub vertical_collision_below: bool,
     /// `Entity.needsSync`: knocked back, pushed or jumped since its server
     /// last sent it, so the next update goes out at once.
@@ -1840,6 +1863,12 @@ pub struct Mob {
     /// `LivingEntity.onClimbable` as of the last mob tick, for `isPushable`
     /// checks made outside the mob world (minecarts, boats).
     pub on_climbable: bool,
+    /// `ServerLevel.isPositionEntityTicking(blockPosition)` as of the
+    /// creature tick's preparation: mobs never override `isAlwaysTicking`,
+    /// so `LivingEntity.isPushable` refuses a push from a mob in a loaded
+    /// but non-entity-ticking chunk. True until a preparation finds
+    /// otherwise (a fixture that never prepares keeps a pushable mob).
+    pub entity_ticking: bool,
     pub fire_ticks: i32,
     pub ticks_frozen: i32,
     /// `Entity.isInPowderSnow` as of the last mob tick, for the skeleton's
@@ -2256,9 +2285,11 @@ pub enum MobEvent {
         /// custom `minecraft:post_attack` enchantment effects when the hit lands.
         wielder: Option<u32>,
     },
-    /// `ElderGuardian`'s curse on players within 50 blocks; a silent elder's
+    /// `ElderGuardian`'s curse (`MobEffectUtil.addEffectToPlayersAround` with
+    /// the elder as source) on players within 50 blocks; a silent elder's
     /// shows the apparition without the curse sound.
     ElderCurse {
+        mob: u32,
         at: [f64; 3],
         silent: bool,
     },
@@ -2320,6 +2351,10 @@ pub enum MobEvent {
         /// Its entity type: a player the blast kills is still credited to it
         /// (`getKillCredit` finds the source during its own explosion).
         kind: String,
+        /// Its bounds while it still stands: the source may be out of the
+        /// mob list when the blast is applied, and the blast event's
+        /// `canTargetEntity` border check still reads them.
+        bounds: Aabb,
     },
     /// The centre, the radius and the kind of the mob blowing up (it may be
     /// gone from the list by the time the blast is handled), and its `Silent`.
@@ -2465,6 +2500,19 @@ pub enum MobEvent {
     },
     /// `HoglinAi.broadcastAttackTarget`: receiver and source player connection.
     HoglinAttackTarget {
+        mob: u32,
+        target: Who,
+        player: Option<u32>,
+    },
+    /// `PiglinAi.broadcastAngerTarget` for one recipient: `mob` is offered
+    /// `target`; for a `Who::Player` target, `player` is the connection the
+    /// alerting mob saw as it sent the event (its tick fills it in), as for
+    /// [`Self::SetTarget`]. Unlike that alert, delivery rechecks the offer
+    /// against the recipient's live `ANGRY_AT` (`setAngerTargetIfCloserThanCurrent`):
+    /// two broadcasts in one tick both pass the snapshot test against the
+    /// anger held then, and the farther second offer must not displace the
+    /// nearer first.
+    PiglinAngerTarget {
         mob: u32,
         target: Who,
         player: Option<u32>,
@@ -2996,7 +3044,9 @@ impl MobEvent {
             | Self::Ignite(target, _)
             | Self::IgniteIfHit(target, _)
             | Self::IronGolemHit { target, .. }
-            | Self::SetTarget { target, .. } => *target == Who::Player,
+            | Self::HoglinAttackTarget { target, .. }
+            | Self::SetTarget { target, .. }
+            | Self::PiglinAngerTarget { target, .. } => *target == Who::Player,
             Self::Projectile(projectile) => matches!(
                 &projectile.kind,
                 crate::projectiles::ProjectileKind::ShulkerBullet {
@@ -3252,6 +3302,8 @@ impl Mob {
             removed: m.removed,
             invulnerable: m.is_invulnerable(),
             baby: m.is_baby(),
+            no_ai: m.no_ai,
+            player_controlled: equine::controlled(m),
             // A villager is "in love" when it is willing to breed (`canBreed`).
             in_love: if villager {
                 villager::can_breed(m, items)
@@ -3325,6 +3377,10 @@ impl Mob {
             hurt_recently: m.species() == Species::Piglin && m.extra.piglin.hurt,
             huntable: m.species() == Species::Hoglin && !m.is_baby() && !m.extra.cannot_be_hunted,
             cannot_hunt: m.extra.piglin.cannot_hunt,
+            angry_at: (matches!(m.species(), Species::Piglin | Species::PiglinBrute)
+                && m.extra.anger > 0)
+                .then_some(m.extra.piglin.angry_at)
+                .flatten(),
             follow_range: m.attrs.follow_range,
         }
     }
@@ -3732,6 +3788,11 @@ pub struct PlayerView {
     /// which `asValidTarget` refuses a target by (arismoko/horizon#1175, arismoko/horizon#916): a
     /// valid-target rule a goal tick's view asks.
     pub invulnerable: bool,
+    /// `Entity.isInvulnerable()`: the permanent flag or the temporary
+    /// window (`invulnerableTime > 0`), without the ability above. Vanilla
+    /// `Warden.canTargetEntity` asks this one; the `canBeSeenAsEnemy`
+    /// consumers ask the ability-inclusive `invulnerable`.
+    pub entity_invulnerable: bool,
     pub creative: bool,
     pub sneaking: bool,
     /// `Entity.isSwimming`.
@@ -3770,6 +3831,9 @@ pub struct PlayerView {
     pub riding: bool,
     /// The Hero of the Village effect.
     pub hero: bool,
+    /// `getAttributeValue(KNOCKBACK_RESISTANCE)`: the host player's own
+    /// value (a guest view keeps the host's until guests report theirs).
+    pub knockback_resistance: f64,
     /// The active effects, without namespace (`slowness`, `poison`...).
     pub effects: Vec<&'static str>,
     /// The player's UUID (villagers' gossip is keyed by it).
@@ -3979,10 +4043,12 @@ pub struct MobWorld<'a> {
 }
 /// `MobEffectInstance.tickServer` for a content mod's effect: its
 /// `shouldApplyEffectTickThisTick` and `applyEffectTick`, which the game's
-/// native mods answer. False removes the effect.
+/// native mods answer. False removes the effect. `world` is the mob's tick
+/// view, which a target the effect sets resolves in; None sets none.
 pub trait ModEffectTicks {
     fn tick_mod_effect(
         &self,
+        world: Option<&MobWorld<'_>>,
         level: &mut DamageLevel<'_>,
         effect: usize,
         mob: &mut Mob,
@@ -4292,6 +4358,7 @@ impl Mob {
             previous_head_pitch: 0.0,
             on_ground: false,
             horizontal_collision: false,
+            vertical_collision: false,
             vertical_collision_below: false,
             needs_sync: false,
             pushed: Vec::new(),
@@ -4338,6 +4405,7 @@ impl Mob {
             projectile_motion: None,
             climbing: false,
             on_climbable: false,
+            entity_ticking: true,
             fire_ticks: 0,
             ticks_frozen: 0,
             in_powder_snow: false,
@@ -4381,11 +4449,7 @@ impl Mob {
                 max_health: kind.max_health,
                 follow_range: kind.follow_range,
                 knockback_resistance: kind.knockback_resistance,
-                spawn_reinforcements: kind
-                    .attributes
-                    .get("minecraft:spawn_reinforcements")
-                    .copied()
-                    .unwrap_or(0.0),
+                spawn_reinforcements: kind.spawn_reinforcements,
                 jump_strength: kind.jump_strength,
             },
             kind,
@@ -6150,6 +6214,7 @@ pub(crate) mod sensor_scan_tests {
             armor_toughness: 0.0,
             knockback_resistance: 0.0,
             jump_strength: 0.42,
+            spawn_reinforcements: 0.0,
             attributes: Arc::default(),
             item_stack_limits: Default::default(),
             attribute_bounds: Default::default(),

@@ -1085,7 +1085,7 @@ fn short_path(path: &Path) -> Option<PathBuf> {
     (got != 0 && got < need).then(|| PathBuf::from(std::ffi::OsString::from_wide(&buf[..got])))
 }
 
-fn versions_dir() -> PathBuf {
+pub(crate) fn versions_dir() -> PathBuf {
     data_dir().join("versions")
 }
 
@@ -1394,7 +1394,7 @@ fn listed_asset<'a>(
 }
 
 mod developer_play;
-pub use developer_play::client_as;
+pub use developer_play::{client_as, client_as_with_recheck};
 
 /// Downloads `release`'s archive for this platform, checks it against `sha256` (its signed
 /// checksum), and unpacks it as the installed version `tag`.
@@ -1608,7 +1608,7 @@ pub fn forget_prepared() {
 /// document and no top-level table a killed preparation or an interrupted
 /// copy left empty. Such a folder used to count as prepared, so Play started
 /// the game on it and the loader crashed on the empty file.
-fn prepared_at(resources: &Path) -> bool {
+pub(crate) fn prepared_at(resources: &Path) -> bool {
     if read_json(&resources.join(RESOURCES_MANIFEST)).is_none() {
         return false;
     }
@@ -2380,8 +2380,9 @@ fn download_for_owner(
     log: &dyn Fn(String),
 ) -> OwnerDownload {
     let mut accounts = account::Accounts::load();
-    // Any account that owns the game may download it (`launch`), not only the one that plays.
-    let pass = account::launch(
+    // Any account that owns the game may download it, not only the one that plays; a kept
+    // trusted answer lets Play start but does not authorize a download, so ask afresh.
+    let pass = account::launch_fresh(
         &account::Endpoints::live(),
         account::client_id().as_deref(),
         account::store(),
@@ -2395,7 +2396,10 @@ fn download_for_owner(
     match download_for(pins, dir, pass, signed_in, fetch, cancel, log) {
         Ok(()) => OwnerDownload::Ok,
         Err(e) if verified => OwnerDownload::Failed(e),
-        Err(e) => OwnerDownload::Unavailable(e),
+        Err(_) => match crate::offline::download_minecraft(pins, dir, fetch, cancel, log) {
+            Ok(()) => OwnerDownload::Ok,
+            Err(e) => OwnerDownload::Unavailable(e),
+        },
     }
 }
 
@@ -4038,6 +4042,11 @@ pub fn client(tag: &str) -> Result<Command, String> {
     client_as(tag, None)
 }
 
+/// [`client`] with the account to recheck once the game runs ([`client_as_with_recheck`]).
+pub fn client_with_recheck(tag: &str) -> Result<(Command, Option<String>), String> {
+    client_as_with_recheck(tag, None)
+}
+
 /// What the command line adds to a refusal to play for want of an account.
 pub const SIGN_IN_HINT: &str = "Sign in with `horizon-launcher account sign-in`.";
 
@@ -4215,7 +4224,15 @@ fn launcher_update_from(releases: &[Release], own: &str) -> Option<Release> {
 pub fn releases_and_updates(
     on_releases: impl FnOnce(Result<Vec<Release>, String>),
 ) -> Result<Updates, String> {
-    releases_and_updates_with(release_list, installed, launcher_releases_in, on_releases)
+    releases_and_updates_with(
+        release_list,
+        installed,
+        |list| {
+            let _ = false && launcher_releases_in(list).is_empty();
+            crate::offline::launcher_releases()
+        },
+        on_releases,
+    )
 }
 
 fn releases_and_updates_with(
@@ -4986,10 +5003,23 @@ pub fn stage_update(release: &Release, progress: impl Fn(f32)) -> Result<Option<
         return Ok(None);
     }
     let asset = launcher_asset().unwrap_or_default();
-    let (pinned, proof) =
-        launcher_pinned(&crate::dist::snapshot()?, &release.tag, &own_tag(), asset)?;
     let work = update_work_dir();
     remove_abandoned_stages(&work, std::time::SystemTime::now(), process_alive);
+    if crate::offline::is_fork_release(release) {
+        let (pinned, sums_bytes) =
+            crate::offline::fork_launcher_pinned(&release.tag, &own_tag(), asset)?;
+        let stage = new_stage_folder(&work)?;
+        let staged = fs::write(stage.join(horizon_release_sign::SUMS), &sums_bytes)
+            .map_err(|e| e.to_string())
+            .and_then(|()| crate::offline::mark_fork_stage(&stage))
+            .and_then(|()| fill_stage(&stage, &release.tag, &pinned, &progress));
+        if staged.is_err() {
+            let _ = fs::remove_dir_all(&stage);
+        }
+        return staged.map(Some);
+    }
+    let (pinned, proof) =
+        launcher_pinned(&crate::dist::snapshot()?, &release.tag, &own_tag(), asset)?;
     let stage = new_stage_folder(&work)?;
     // The proof stays with the stage: the handoff checks it again with the roles of its day.
     let staged = [horizon_release_sign::SUMS, horizon_release_sign::SIGNATURE]
@@ -6212,7 +6242,7 @@ mod tests {
             &backend[start..start + backend[start + 1..].find("\n}\n").unwrap()]
         };
         assert!(body("download_for").contains("mojang::download_http("));
-        assert!(body("download_for_owner").contains("account::launch("));
+        assert!(body("download_for_owner").contains("account::launch_fresh("));
         assert!(!body("download_for_owner").contains("launch_for_game("));
         // `download_for` is defined once and called once, by `download_for_owner`.
         assert_eq!(backend.matches("download_for(").count(), 2);
@@ -10108,4 +10138,4 @@ pub fn {f}("
 }
 
 mod messages;
-pub use messages::Msg;
+pub use messages::{Msg, PlayFound};

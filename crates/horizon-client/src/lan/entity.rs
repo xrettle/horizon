@@ -9,11 +9,16 @@ use super::tracking;
 use horizon_protocol::{
     buf::pack_degrees,
     entity_data::{Particle, Value, serializer},
+    head_rotation_sync::{self, Head},
     item::Stack,
-    packets::play::{
-        self, AddEntity, AttributeSnapshot, EntityPositionSync, MoveEntity, MoveEntityPos,
-        MoveEntityPosRot, MoveEntityRot, PositionPath, RotateHead, SetEntityData, SetEntityLink,
-        SetEntityMotion, SetEquipment, SetPassengers, UpdateAttributes, VecDelta,
+    packets::{
+        configuration::CustomPayload,
+        play::{
+            self, AddEntity, AttributeSnapshot, EntityPositionSync, MoveEntity, MoveEntityPos,
+            MoveEntityPosRot, MoveEntityRot, PositionPath, RotateHead, SetEntityData,
+            SetEntityLink, SetEntityMotion, SetEquipment, SetPassengers, UpdateAttributes,
+            VecDelta,
+        },
     },
 };
 use std::sync::Arc;
@@ -335,6 +340,9 @@ impl Riding {
 
 /// What a level's clients were last told about one entity (ServerEntity's
 /// fields), shared by every client that tracks it.
+// The cold lists below are boxed on purpose: `Option<Box<Vec<_>>>` is one
+// word where `Option<Vec<_>>` is three, and most entities never hold them.
+#[allow(clippy::box_collection)]
 struct ServerEntity {
     /// What the mods hear of it when a client starts or stops tracking it.
     tracked: Arc<Tracked>,
@@ -359,11 +367,14 @@ struct ServerEntity {
     /// lastSentMovement.
     velocity: [f64; 3],
     /// NewMinecartBehavior.lerpSteps accumulated across tracking intervals.
-    minecart_steps: Vec<play::MinecartStep>,
+    /// Boxed: only a minecart ever holds steps, so every other entity pays a
+    /// pointer in its slot instead of a vec's three words.
+    minecart_steps: Option<Box<Vec<play::MinecartStep>>>,
     /// SteppedInterpolationTracker: the positions where it bounced since the
     /// last move sent, with the ticks between them, and the ticks since the
-    /// last one (-1 before the first update).
-    tracked_steps: Vec<([f64; 3], i32)>,
+    /// last one (-1 before the first update). Boxed for the same reason:
+    /// most entities never bounce.
+    tracked_steps: Option<Box<Vec<([f64; 3], i32)>>>,
     ticks_since_step: i32,
     /// trackedDataValues: the entity data the clients hold.
     meta: Vec<(u8, i32, Value)>,
@@ -375,7 +386,8 @@ struct ServerEntity {
     teleport_delay: u32,
     /// lastPassengers, and wasRiding: a passenger's position isn't synced,
     /// and the first update after it dismounts is a full position sync.
-    passengers: Vec<i32>,
+    /// Boxed: only a vehicle ever holds passengers.
+    passengers: Option<Box<Vec<i32>>>,
     was_riding: bool,
     /// The lead's holder the clients were told of.
     leash: Option<i32>,
@@ -470,6 +482,24 @@ fn override_blocks(blocks: Option<f64>) -> Option<i32> {
         .map(|b| b.min(1_000_000.0).ceil() as i32)
 }
 
+/// The shared `kind` string of a `Tracked`: kinds repeat for nearly every
+/// entity (thousands of items, hundreds of zombies), so each distinct kind
+/// keeps one allocation for the process instead of one per entity.
+fn intern_kind(kind: &str) -> Arc<str> {
+    use std::sync::{Mutex, OnceLock};
+    static KINDS: OnceLock<Mutex<std::collections::HashMap<Arc<str>, Arc<str>>>> = OnceLock::new();
+    let mut kinds = KINDS
+        .get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(kind) = kinds.get(kind) {
+        return Arc::clone(kind);
+    }
+    let kind = Arc::from(kind);
+    kinds.insert(Arc::clone(&kind), Arc::clone(&kind));
+    kind
+}
+
 impl ServerEntity {
     /// The tracking range in blocks: a mod's, or the type's chunks (in `i64`
     /// so wide declared ranges scale before clamping).
@@ -487,7 +517,7 @@ impl ServerEntity {
         Self {
             tracked: Arc::new(Tracked {
                 uuid: e.uuid,
-                kind: Arc::from(e.kind.as_str()),
+                kind: intern_kind(&e.kind),
             }),
             kind: if e.general { None } else { kind },
             range,
@@ -504,8 +534,8 @@ impl ServerEntity {
             rotation: (pack_degrees(e.pitch), pack_degrees(e.yaw)),
             head: pack_degrees(e.head_yaw),
             velocity: e.velocity,
-            minecart_steps: e.minecart_steps.clone().unwrap_or_default(),
-            tracked_steps: Vec::new(),
+            minecart_steps: e.minecart_steps.clone().map(Box::new),
+            tracked_steps: None,
             ticks_since_step: -1,
             meta: e.meta.clone(),
             equipment: e.equipment.clone(),
@@ -513,7 +543,8 @@ impl ServerEntity {
             was_on_ground: e.on_ground,
             tick: 0,
             teleport_delay: 0,
-            passengers: riding.passengers(e.id).to_vec(),
+            passengers: (!riding.passengers(e.id).is_empty())
+                .then(|| Box::new(riding.passengers(e.id).to_vec())),
             was_riding: false,
             leash: e.leash,
             seen: 0,
@@ -646,7 +677,9 @@ impl ServerEntity {
     /// ticks since the last one, if any passed.
     fn add_step(&mut self, position: [f64; 3]) {
         if self.ticks_since_step > 0 {
-            self.tracked_steps.push((position, self.ticks_since_step));
+            self.tracked_steps
+                .get_or_insert_with(|| Box::new(Vec::new()))
+                .push((position, self.ticks_since_step));
             self.ticks_since_step = 0;
         }
     }
@@ -657,15 +690,23 @@ impl ServerEntity {
     /// ground), velocity for types that track it, changed data at once.
     fn send_changes(&mut self, e: &EntityState, riding: &Riding, out: &mut Vec<play::Clientbound>) {
         if let Some(steps) = &e.minecart_steps {
-            self.minecart_steps.extend_from_slice(steps);
-        } else {
-            self.minecart_steps.clear();
+            self.minecart_steps
+                .get_or_insert_with(|| Box::new(Vec::new()))
+                .extend_from_slice(steps);
+        } else if let Some(steps) = &mut self.minecart_steps {
+            steps.clear();
         }
         let passengers = riding.passengers(e.id);
-        if passengers != self.passengers.as_slice() {
+        let held: &[i32] = self.passengers.as_ref().map_or(&[], |p| p.as_slice());
+        if passengers != held {
             out.push(riding.set_passengers(e.id));
-            self.passengers.clear();
-            self.passengers.extend_from_slice(passengers);
+            self.passengers
+                .get_or_insert_with(|| Box::new(Vec::new()))
+                .clear();
+            self.passengers
+                .as_mut()
+                .expect("just inserted")
+                .extend_from_slice(passengers);
         }
         self.send_leash(e, out);
         // SteppedInterpolationTracker.updateTracking: a tick more since the
@@ -708,7 +749,9 @@ impl ServerEntity {
                     self.rotation = rotation;
                 }
                 // interpolationTracker.clear: a passenger's steps are never sent.
-                self.tracked_steps.clear();
+                if let Some(steps) = &mut self.tracked_steps {
+                    steps.clear();
+                }
                 self.ticks_since_step = 0;
                 self.base = e.position;
                 self.was_riding = true;
@@ -734,10 +777,16 @@ impl ServerEntity {
             if e.stepped {
                 self.add_step(e.position);
             }
-            let path = if self.tracked_steps.is_empty() {
+            let path = if self
+                .tracked_steps
+                .as_ref()
+                .is_none_or(|steps| steps.is_empty())
+            {
                 PositionPath::Linear(e.position)
             } else {
-                PositionPath::Stepped(std::mem::take(&mut self.tracked_steps))
+                PositionPath::Stepped(
+                    std::mem::take(&mut self.tracked_steps).map_or(Vec::new(), |steps| *steps),
+                )
             };
             self.ticks_since_step = 0;
             let sync = EntityPositionSync {
@@ -858,7 +907,11 @@ impl ServerEntity {
         rotate: bool,
         out: &mut Vec<play::Clientbound>,
     ) {
-        if self.minecart_steps.is_empty() {
+        if self
+            .minecart_steps
+            .as_ref()
+            .is_none_or(|steps| steps.is_empty())
+        {
             let distance: f64 = (0..3).map(|k| (e.position[k] - self.base[k]).powi(2)).sum();
             let motion: f64 = (0..3)
                 .map(|k| (e.velocity[k] - self.velocity[k]).powi(2))
@@ -868,20 +921,27 @@ impl ServerEntity {
                 || rotate
                 || motion > 1.0e-7
             {
-                self.minecart_steps.push(play::MinecartStep {
-                    position: e.position,
-                    movement: e.velocity,
-                    yaw: rotation.1,
-                    pitch: rotation.0,
-                    weight: 1.0,
-                });
+                self.minecart_steps
+                    .get_or_insert_with(|| Box::new(Vec::new()))
+                    .push(play::MinecartStep {
+                        position: e.position,
+                        movement: e.velocity,
+                        yaw: rotation.1,
+                        pitch: rotation.0,
+                        weight: 1.0,
+                    });
             }
         }
-        if !self.minecart_steps.is_empty() {
+        if self
+            .minecart_steps
+            .as_ref()
+            .is_some_and(|steps| !steps.is_empty())
+        {
             out.push(play::Clientbound::MoveMinecartAlongTrack(
                 play::MoveMinecartAlongTrack {
                     id: e.id,
-                    steps: std::mem::take(&mut self.minecart_steps),
+                    steps: std::mem::take(&mut self.minecart_steps)
+                        .map_or(Vec::new(), |steps| *steps),
                 },
             ));
         }
@@ -1196,6 +1256,9 @@ pub struct Viewer<'a> {
     pub permission: u8,
     /// Its client is Horizon's (`Guest::is_horizon`): it may receive Horizon-only data.
     pub horizon: bool,
+    /// Its connection negotiated head rotation sync (`Guest::negotiated_head_rotation_sync`):
+    /// the exact head yaw goes with the byte-sized rotation packets.
+    pub head_sync: bool,
     /// Its client negotiated both `horizon:general_entity` and
     /// `horizon:attachment_sync` (`Guest::negotiated_general_entity`): it may
     /// be paired with mod-declared general entities.
@@ -1458,6 +1521,20 @@ impl Bodies {
             _ => &self.all,
         }
     }
+}
+
+/// The exact head yaw of `heads` as one `horizon:head_rotation_sync` custom payload; None
+/// when it cannot be written (a yaw that is not finite), never for its count.
+fn head_sync_body(heads: Vec<Head>) -> Option<super::Body> {
+    let data = head_rotation_sync::encode(&head_rotation_sync::Message { heads }).ok()?;
+    Some(
+        play::Clientbound::CustomPayload(CustomPayload {
+            channel: head_rotation_sync::CHANNEL.into(),
+            data,
+        })
+        .encode()
+        .into(),
+    )
 }
 
 impl Entities {
@@ -2075,6 +2152,7 @@ impl Entities {
         viewers: &mut [Viewer],
         active: &[usize],
     ) {
+        let mut heads: Vec<Vec<Head>> = viewers.iter().map(|_| Vec::new()).collect();
         for &index in active {
             let e = entities[index];
             let s = self.states.at_mut(self.states.slot_of_index(index));
@@ -2105,9 +2183,15 @@ impl Entities {
             if self.packets.is_empty() && !self.pairs[index] {
                 continue;
             }
+            // The exact head yaw the byte-sized updates carry this tick, for a client
+            // that negotiated the channel.
+            let head = self.packets.iter().find_map(|p| match p {
+                play::Clientbound::RotateHead(h) if h.id == e.id => Some(e.head_yaw),
+                _ => None,
+            });
             let mut encoded = false;
             let mut pairing: Option<Option<Bodies>> = None;
-            for (v, flags) in viewers.iter_mut().zip(&self.flags) {
+            for (viewer_index, (v, flags)) in viewers.iter_mut().zip(&self.flags).enumerate() {
                 let f = flags[index];
                 if f & TRACKS != 0 {
                     if self.packets.is_empty() {
@@ -2118,6 +2202,11 @@ impl Entities {
                         encoded = true;
                     }
                     v.out.extend(self.bodies.to(v).iter().cloned());
+                    if v.head_sync
+                        && let Some(yaw) = head
+                    {
+                        heads[viewer_index].push(Head { id: e.id, yaw });
+                    }
                 } else if f & SEES != 0
                     && !e.bare
                     && let Some(bodies) =
@@ -2131,6 +2220,12 @@ impl Entities {
                         }
                         v.out.extend(self.bodies.to(v).iter().cloned());
                     }
+                    if v.head_sync {
+                        heads[viewer_index].push(Head {
+                            id: e.id,
+                            yaw: e.head_yaw,
+                        });
+                    }
                     if v.tracker
                         .seen
                         .insert(e.id, Arc::clone(&s.tracked))
@@ -2143,6 +2238,13 @@ impl Entities {
                         });
                     }
                 }
+            }
+        }
+        // One custom payload per client a tick, splitting only past MAX_HEADS: the
+        // same bytes as the parallel pass (`runs.rs`).
+        for (v, heads) in viewers.iter_mut().zip(heads) {
+            for chunk in heads.chunks(horizon_protocol::head_rotation_sync::MAX_HEADS) {
+                v.out.extend(head_sync_body(chunk.to_vec()));
             }
         }
     }
@@ -2303,6 +2405,7 @@ mod tests {
                         .map(|(k, (tracker, out))| Viewer {
                             entity_id: 1 + k as i32,
                             horizon: true,
+                            head_sync: false,
                             general_entity: false,
                             sources: None,
                             spectator: false,
@@ -2461,6 +2564,88 @@ mod tests {
         let mut out = Vec::new();
         s.send_changes(e, &Riding::default(), &mut out);
         out
+    }
+
+    /// The exact head yaw goes where the byte-sized `RotateHead` goes, but only to a
+    /// client that negotiated the channel.
+    #[test]
+    fn exact_head_yaw_goes_only_to_a_client_that_negotiated_it() {
+        use horizon_protocol::buf::Reader;
+        let chunks = [(0, 0)].into_iter().collect();
+        let mut all = vec![state(0.0)];
+        let mut trackers = [Tracker::default(), Tracker::default()];
+        let mut outs: [Vec<crate::lan::Body>; 2] = [Vec::new(), Vec::new()];
+        let mut level = Entities::default();
+        let mut viewers: Vec<Viewer> = trackers
+            .iter_mut()
+            .zip(outs.iter_mut())
+            .enumerate()
+            .map(|(k, (tracker, out))| Viewer {
+                entity_id: 100 + k as i32,
+                spectator: false,
+                permission: 0,
+                horizon: true,
+                head_sync: k == 0,
+                general_entity: false,
+                moved: true,
+                position: [0.0; 3],
+                view_distance: 10,
+                chunks: &chunks,
+                sources: None,
+                tracker,
+                out,
+                gone: None,
+            })
+            .collect();
+        let tick =
+            |all: &mut Vec<EntityState>, level: &mut Entities, viewers: &mut [Viewer<'_>]| {
+                let refs: Vec<&EntityState> = all.iter().collect();
+                level.tick(&refs, &Riding::default(), viewers, |_| Some(100));
+            };
+        // The first tick pairs both clients with the zombie.
+        tick(&mut all, &mut level, &mut viewers);
+        // A head turn no byte carries, sent at once rather than at its update interval.
+        all[0].head_yaw = 12.34;
+        all[0].needs_sync = true;
+        tick(&mut all, &mut level, &mut viewers);
+        drop(viewers);
+        let heads = |out: &[crate::lan::Body]| -> Vec<f32> {
+            let mut yaws = Vec::new();
+            for packet in out.iter().flat_map(crate::lan::Body::packets) {
+                let mut r = Reader::new(packet);
+                let Ok(id) = r.varint() else { continue };
+                if let Ok(play::Clientbound::CustomPayload(p)) =
+                    play::Clientbound::decode(id, r.rest())
+                    && p.channel == head_rotation_sync::CHANNEL
+                {
+                    yaws.extend(
+                        head_rotation_sync::decode(&p.data)
+                            .unwrap()
+                            .heads
+                            .iter()
+                            .map(|h| h.yaw),
+                    );
+                }
+            }
+            yaws
+        };
+        // The pairing's exact yaw, then the turn; none for the client without the channel.
+        assert_eq!(heads(&outs[0]), vec![0.0, 12.34]);
+        assert!(heads(&outs[1]).is_empty());
+        // Both got the vanilla byte-sized rotation.
+        let rotates = |out: &[crate::lan::Body]| {
+            out.iter()
+                .flat_map(crate::lan::Body::packets)
+                .any(|packet| {
+                    let mut r = Reader::new(packet);
+                    let Ok(id) = r.varint() else { return false };
+                    matches!(
+                        play::Clientbound::decode(id, r.rest()),
+                        Ok(play::Clientbound::RotateHead(_))
+                    )
+                })
+        };
+        assert!(rotates(&outs[0]) && rotates(&outs[1]));
     }
 
     #[test]
@@ -3102,6 +3287,7 @@ mod tests {
                     spectator: self.spectators[0],
                     permission: self.permissions[0],
                     horizon: true,
+                    head_sync: false,
                     general_entity: false,
                     moved: self.moved[0],
                     position: self.positions[0],
@@ -3117,6 +3303,7 @@ mod tests {
                     spectator: self.spectators[1],
                     permission: self.permissions[1],
                     horizon: true,
+                    head_sync: false,
                     general_entity: false,
                     moved: self.moved[1],
                     position: self.positions[1],
@@ -4014,6 +4201,7 @@ mod tests {
                 .map(|(k, ((tracker, out), chunks))| Viewer {
                     entity_id: 1 + k as i32,
                     horizon: true,
+                    head_sync: false,
                     general_entity: false,
                     sources: None,
                     spectator: false,
@@ -4084,6 +4272,7 @@ mod tests {
                 Viewer {
                     entity_id: 1,
                     horizon: true,
+                    head_sync: false,
                     general_entity: false,
                     sources: None,
                     spectator: false,
@@ -4099,6 +4288,7 @@ mod tests {
                 Viewer {
                     entity_id: 2,
                     horizon: true,
+                    head_sync: false,
                     general_entity: false,
                     sources: None,
                     spectator: false,
@@ -4133,6 +4323,7 @@ mod tests {
             let mut viewers = vec![Viewer {
                 entity_id: 2,
                 horizon: true,
+                head_sync: false,
                 general_entity: false,
                 sources: None,
                 spectator: false,

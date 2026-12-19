@@ -1532,7 +1532,7 @@ impl Game<'_> {
             if (a.health > 0.0 && a.air_supply < 300)
                 || a.hurt_time > 0
                 || a.health <= 0.0
-                || a.effects.iter().any(|e| e.duration > 0)
+                || a.effects_will_tick()
             {
                 let a = &mut self.armor_stands[i];
                 // Air below the max refills by 4 a tick (`increaseAirSupply`), in
@@ -1547,17 +1547,10 @@ impl Game<'_> {
                 if a.hurt_time > 0 {
                     a.hurt_time -= 1;
                 }
-                // `LivingEntity.tickEffects`: durations count down (an
-                // infinite -1 never expires) and spent effects drop out.
-                if a.effects.iter().any(|e| e.duration > 0) {
-                    for e in &mut a.effects {
-                        if e.duration > 0 {
-                            e.duration -= 1;
-                        }
-                    }
-                    a.effects.retain(|e| e.duration != 0);
-                    let live: Vec<&'static str> = a.effects.iter().map(|e| e.id).collect();
-                    a.hidden_effects.retain(|h| live.contains(h));
+                // `LivingEntity.tickEffects` counts the stand's active
+                // effects down (and drops the spent ones).
+                if a.effects_will_tick() {
+                    a.tick_effects();
                 }
                 // `LivingEntity.baseTick` -> `tickDeath`: a stand at zero health
                 // (loaded or merged so; damage breaks a stand at once instead)
@@ -1633,13 +1626,28 @@ impl Game<'_> {
             a.push_by_fluid(&self.world, &self.res.motion().fluids, &self.loop_context);
         let in_water = water_height > 0.0;
         let medium = horizon_client::entities::StandMedium::from_heights(water_height, lava_height);
-        // Entity.collide asks for the entities meeting the box stretched
-        // by this tick's movement (the fluid push is already in it).
-        pass.nearby.clear();
-        if let Some(grid) = pass.obstacles.as_mut().filter(|_| travels) {
-            let area = a.bounds().expand_towards(a.velocity);
-            let area = area.inflate(Vec3::new(1.0e-7, 1.0e-7, 1.0e-7));
-            grid.near_except(area, Some(a.id), &mut pass.nearby);
+        // `LivingEntity.aiStep` -> `updateFallFlying`, before travel: a
+        // fall-flying stand that cannot glide (on the ground, a passenger,
+        // levitating, or wearing no working glider) stops this tick.
+        // It runs before the collider query below, so the planned delta
+        // the query expands by is the one travel will move by.
+        if a.fall_flying {
+            let items = self.res.items();
+            let glides = !a.on_ground
+                && a.vehicle.is_none()
+                && !a.effects.iter().any(|e| e.id == "minecraft:levitation")
+                && (0..horizon_items::equipment::SLOT_NAMES.len()).any(|s| {
+                    a.equipment[s].as_ref().is_some_and(|stack| {
+                        horizon_client::item_sync::can_glide_using(
+                            stack,
+                            horizon_items::equipment::SLOT_NAMES[s],
+                            items,
+                        )
+                    })
+                });
+            if !glides {
+                a.fall_flying = false;
+            }
         }
         let (world, registry, facts, collision, climbing) = (
             &self.world,
@@ -1653,6 +1661,17 @@ impl Game<'_> {
             binding: collision,
             subject: None,
         };
+        // Entity.collide asks for the entities meeting the box stretched
+        // by this tick's movement (the fluid push is already in it): the
+        // planned delta, fall-flying shaping included, not the velocity
+        // travel starts from.
+        pass.nearby.clear();
+        if let Some(grid) = pass.obstacles.as_mut().filter(|_| travels) {
+            let planned = a.planned_move_velocity(world, climbing, medium);
+            let area = a.bounds().expand_towards(planned);
+            let area = area.inflate(Vec3::new(1.0e-7, 1.0e-7, 1.0e-7));
+            grid.near_except(area, Some(a.id), &mut pass.nearby);
+        }
         let mut tops: Vec<BlockPos> = Vec::new();
         // Entity.checkFallDamage: a stand not yet in water looks again after its move
         // (`updateInWaterStateAndDoWaterCurrentPushing`, water alone), so the move that
@@ -1673,31 +1692,11 @@ impl Game<'_> {
                 entered = water > 0.0;
             }
         };
-        // `LivingEntity.aiStep` -> `updateFallFlying`, before travel: a
-        // fall-flying stand that cannot glide (on the ground, a passenger,
-        // or wearing no glider in the slot it equips to) stops this tick.
-        if a.fall_flying {
-            let items = self.res.items();
-            let glides = !a.on_ground
-                && a.vehicle.is_none()
-                && (0..horizon_items::equipment::SLOT_NAMES.len()).any(|s| {
-                    a.equipment[s].as_ref().is_some_and(|stack| {
-                        horizon_client::item_sync::can_glide_using(
-                            stack,
-                            horizon_items::equipment::SLOT_NAMES[s],
-                            items,
-                        )
-                    })
-                });
-            if !glides {
-                a.fall_flying = false;
-            }
-        }
         if let Some(step) = a.tick_move_looking(
             &mut scene,
             facts,
             climbing,
-            in_water,
+            medium,
             Some(self.border.geometry()),
             &pass.nearby,
             &self.loop_context,
@@ -1959,8 +1958,7 @@ impl Game<'_> {
         if !in_snow && frozen == 0 {
             return false;
         }
-        let cleared =
-            a.freeze_cleared_by_blocks(&self.world, self.res.facts(), self.pack.assets.registry);
+        let cleared = a.freeze_cleared_by_blocks(&self.world, self.res.facts());
         // ArmorStand inherits LivingEntity.canFreeze: not a spectator, not a
         // `#freeze_immune_entity_types` type (armor_stand is not), and no
         // `#freeze_immune_wearables` piece in an armor slot (the body's too).
@@ -3619,6 +3617,7 @@ mod worn_equipment_tests {
             armor_toughness: 0.0,
             knockback_resistance: 0.0,
             jump_strength: 0.42,
+            spawn_reinforcements: 0.0,
             attributes: Default::default(),
             item_stack_limits: Default::default(),
             attribute_bounds: Default::default(),

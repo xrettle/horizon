@@ -573,6 +573,10 @@ fn install(staged: &Staged) -> Result<(), String> {
     let target = backend::update_target();
     let installed = backend::installed_launcher_version(&target);
     let Some(staged) = still_wanted(installed.as_deref(), staged, || {
+        if crate::offline::has_fork_stage(&work, staged) {
+            return crate::offline::offered_fork_stage(&work, staged, &backend::own_tag())
+                .map_err(|why| format!("{} was not installed: {why}", staged.tag));
+        }
         let snapshot = crate::dist::snapshot()?;
         backend::offered_stage(&snapshot, &work, staged, &backend::own_tag())
             .map_err(|why| format!("{} was not installed: {why}", staged.tag))

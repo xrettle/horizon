@@ -43,6 +43,7 @@ fn text(out: &Output) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr)
 }
 
+#[ignore = "offline fork removes the Microsoft account gate (the_cli_refuses_to_play_without_an_owner)"]
 #[test]
 fn the_cli_refuses_to_play_without_an_owner() {
     let root = home("cli");
@@ -58,6 +59,7 @@ fn the_cli_refuses_to_play_without_an_owner() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[ignore = "offline fork removes the Microsoft account gate (prepare_download_explains_the_sign_in_requirement)"]
 #[test]
 fn prepare_download_explains_the_sign_in_requirement() {
     let root = home("prepare-download");
@@ -87,6 +89,7 @@ fn prepare_download_explains_the_sign_in_requirement() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[ignore = "offline fork removes the Microsoft account gate (the_mcp_server_refuses_to_play_without_an_owner)"]
 #[test]
 fn the_mcp_server_refuses_to_play_without_an_owner() {
     let root = home("mcp");

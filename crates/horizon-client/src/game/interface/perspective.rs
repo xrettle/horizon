@@ -242,6 +242,7 @@ fn player_mob_type(
         armor_toughness: 0.0,
         knockback_resistance: 0.0,
         jump_strength: 0.42,
+        spawn_reinforcements: 0.0,
         attributes: Default::default(),
         item_stack_limits: Default::default(),
         attribute_bounds: Default::default(),
@@ -601,6 +602,7 @@ impl Game<'_> {
         let armor = self.armor.clone();
         let riding = self.riding.is_some();
         let hurt = p.health.hurt_animation_time;
+        let dead_or_dying = p.health.dead_or_dying();
         let avatar = self.avatar;
         let previous_position = self.previous_position;
         // LivingEntity.getBedOrientation: the model lies in the bed as
@@ -608,6 +610,21 @@ impl Game<'_> {
         let bed = self.sleeping.map_or(0, |head| self.bed_facing(head));
         let spectator = self.spectator();
         let ridden = self.ridden_body();
+        if !self.right || self.screen != Screen::Playing || dead_or_dying {
+            self.legacy_block_suppressed = None;
+        }
+        // Combat feel Legacy: mirror first-person 1.8.9 sword blocking in the local player's
+        // third-person arm pose without altering gameplay `self.using`.
+        let legacy_block = self.legacy_sword_blocking(main.as_ref(), self.offhand.as_ref());
+        let (using, using_off_hand, use_animation) = if legacy_block {
+            (
+                using.max(1),
+                false,
+                horizon_core::use_animation::UseAnimation::Block,
+            )
+        } else {
+            (using, using_off_hand, use_animation)
+        };
         let Some(m) = self.player_model.as_mut() else {
             return;
         };

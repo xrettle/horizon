@@ -119,3 +119,48 @@ pub const HORIZON_MIXINS_SOURCE: &str =
 /// whose `sdk.json` names their build; a release's tag and file follow. `HORIZON_SDK_BASE`
 /// overrides it.
 pub const SDK_RELEASES: &str = "https://github.com/horizon-rust/horizon/releases/download";
+
+/// Fork repository whose launcher releases keep offline patches intact during self-updates.
+pub const FORK_REPO: &str = "xrettle/horizon";
+
+/// GitHub Releases API endpoint for fork launcher self-updates.
+pub const FORK_RELEASES_API: &str =
+    "https://api.github.com/repos/xrettle/horizon/releases?per_page=30";
+
+/// Download URL template for fork launcher release assets.
+pub const FORK_RELEASE_DOWNLOAD: &str =
+    "https://github.com/xrettle/horizon/releases/download/{tag}/{file}";
+
+/// Fork GitHub origin prefix for recognizing fork launcher release URLs.
+pub const FORK_GITHUB_PREFIX: &str = "https://github.com/xrettle/horizon/";
+
+/// Fallback mirror base for Mojang downloads when direct Mojang CDN is unreachable.
+pub const BMCLAPI_MIRROR_BASE: &str = "https://bmclapi.bangbang93.com";
+
+/// Mojang endpoint prefix rewrites for BMCLAPI fallback downloads.
+pub const BMCLAPI_REWRITES: &[(&str, &str)] = &[
+    (
+        "https://piston-data.mojang.com/",
+        "https://bmclapi.bangbang93.com/",
+    ),
+    (
+        "https://piston-meta.mojang.com/",
+        "https://bmclapi.bangbang93.com/",
+    ),
+    (
+        "https://libraries.minecraft.net/",
+        "https://bmclapi.bangbang93.com/maven/",
+    ),
+    (
+        "https://resources.download.minecraft.net/",
+        "https://bmclapi.bangbang93.com/assets/",
+    ),
+    (
+        "https://launchermeta.mojang.com/",
+        "https://bmclapi.bangbang93.com/",
+    ),
+    (
+        "https://launcher.mojang.com/",
+        "https://bmclapi.bangbang93.com/",
+    ),
+];

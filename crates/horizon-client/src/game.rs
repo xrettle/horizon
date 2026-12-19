@@ -210,8 +210,8 @@ use {
         fluid::FluidState,
         level::{
             Behaviours, BucketContent, EntityQuery, Landing, LevelAccess, LevelEvent, PlaceContext,
-            PlaceOutcome, PlacementContext, PlayerContext, PlayerEffect, RandomTickMaskUpdate,
-            Ticks, flags as level_flags,
+            PlaceOutcome, PlacementContext, PlacementSource, PlayerContext, PlayerEffect,
+            RandomTickMaskUpdate, Ticks, flags as level_flags,
         },
         registry::BlockStateId,
     },
@@ -1258,6 +1258,10 @@ struct Game<'a> {
     right_click_emulation: horizon_client_input::mouse::RightClickEmulation,
     left: bool,
     right: bool,
+    /// Hotbar slot whose current `key.use` hold was consumed by a block, entity, or
+    /// non-shield item interaction, suppressing the Legacy 1.8.9 sword-blocking pose
+    /// until `key.use` is released, a new press starts, the slot changes, or play ends.
+    legacy_block_suppressed: Option<usize>,
     cursor: GuiPointer,
     /// The cursor icon the window shows (`widgets::take_cursor` each frame).
     cursor_icon: horizon_client::widgets::Cursor,
@@ -1435,6 +1439,8 @@ struct Game<'a> {
     hud_batch: HudBatch,
     /// When `hud_batch` was built, and whether this frame may reuse it (game/interface/hud_throttle.rs).
     hud_throttle: hud_throttle::HudThrottle,
+    /// The hotbar's items as the last HUD build drew them (game/interface/hotbar_memo.rs).
+    hotbar_items: hotbar_memo::HotbarItems,
     /// Reusable per-frame HUD layout draw list shared across crosshair/hotbar/health/xp passes.
     hud_draws: Vec<hud_layout::GuiDraw>,
     /// Reusable per-frame glyph scratch buffer shared across HUD text draws.
@@ -1538,9 +1544,25 @@ struct Game<'a> {
     spawn_spiral: horizon_client::world_spawn::ChunkSpiral,
     /// A new player's spawn search, while its candidates' chunks load.
     player_spawn: Option<horizon_client::world_spawn::PlayerSpawnFinder>,
-    /// Chunks a respawn search waits for this tick, kept loading beside the
-    /// player's own (taken by `update_world`).
-    spawn_wait: Vec<(i32, i32)>,
+    /// Joins waiting on a new player's spawn search
+    /// (`ServerPlayer.adjustSpawnLocation`): connection, the finder held
+    /// between tries, the entity snapshot for their placement, the world
+    /// spawn feet the search started from, the renamed-join note, the feet
+    /// once the search has chosen them (while the spawn area loads), and
+    /// whether the feet are a returning player's saved place.
+    pending_spawns: Vec<(
+        u32,
+        Option<horizon_client::world_spawn::PlayerSpawnFinder>,
+        Vec<horizon_client::lan::entity::EntityState>,
+        [f64; 3],
+        Option<String>,
+        Option<[f64; 3]>,
+        bool,
+    )>,
+    /// Chunks a spawn search waits for, by the level that must load them,
+    /// kept loading beside that level's own (taken by its `update_world`;
+    /// another level's update leaves them for their own).
+    spawn_wait: Vec<(Dim, (i32, i32))>,
     mobs: horizon_client::join_seq::JoinList<Mob>,
     /// The state each armor stand's network entry was last built as, for the stands nobody has
     /// touched since (`ArmorStand::sync_dirty`).
@@ -1658,6 +1680,10 @@ struct Game<'a> {
     /// The arm swing (`LivingEntity.SwingState`) and how many swings started.
     swing: horizon_client::first_person::SwingState,
     swings_started: u32,
+    /// The host's own swings already broadcast to the LAN guests
+    /// (`LivingEntity.swing` to the tracking players): `swings_started`
+    /// minus this is what the next flush sends.
+    host_swings_sent: u32,
     /// Swings of uses whose client predicts them (`SwingSource.PREDICTED`):
     /// a server does not send these back to the player who swung.
     predicted_swings: u32,
@@ -1758,6 +1784,8 @@ struct Game<'a> {
     tick_scratch: TickScratch,
     tick_chunks: horizon_client::tick_chunk_membership::TickChunkMembership,
     tickets: horizon_client::ticket_levels::ChunkTickets,
+    /// The warm tier of a dedicated server's terrain (`tier_terrain`).
+    terrain_tiers: horizon_client::terrain_tiers::TerrainTiers,
     random_tick_sections: horizon_client::random_tick_sections::RandomTickSections,
     /// The chunks `postprocess_chunks` runs generation's marks on, kept per level.
     postprocess_ready: horizon_client::postprocess_ready::PostprocessReady,
@@ -1789,6 +1817,10 @@ struct Game<'a> {
     /// Every equipment slot as of the last equipment check (frost walker),
     /// in `EquipmentSlot` order.
     location_equipment: [Option<ItemStack>; 8],
+    /// Leaving spectator runs the worn equipment's location-changed effects
+    /// at once (`ServerPlayer.setGameMode`), even in the same block on the
+    /// ground; swapped with each guest like `location_equipment`.
+    force_location_effects: bool,
     /// `Cushion` decoration entities (game/entities/cushions.rs).
     cushions: horizon_client::join_seq::JoinList<horizon_client::entities::Cushion>,
     /// Entities of types Horizon does not simulate.
@@ -2021,6 +2053,9 @@ struct Game<'a> {
     extras: extras::ExtrasState,
     /// The PvP & HUD options' state (`game/entities/pvp.rs`).
     pvp: pvp::PvpState,
+    /// The server's legacy combat rule, latched once per server tick
+    /// (`game/world/legacy_rules.rs`), so one hit sees one rule.
+    legacy_combat: std::cell::Cell<bool>,
     /// Horizon mods (`game/modding/mods/mod.rs`), none running unless turned on.
     mods: mods::ModsState,
     /// The in-game browser's worker, separate from the cloneable reload inputs.
@@ -2073,6 +2108,8 @@ struct Game<'a> {
     flight: Option<control::Flight>,
     /// A view-only camera pose from the control socket (`camera pose`).
     control_camera: Option<control::ControlCamera>,
+    /// The view-only camera path built and played through the control socket.
+    control_camera_path: control::ControlCameraPath,
     /// The running agent action from the control socket (game/runtime/agent/mod.rs).
     agent: agent::Agent,
     /// Widget commands waiting for the frame after a click (game/runtime/ui_control.rs).
@@ -2268,6 +2305,9 @@ struct Game<'a> {
     /// `LivingEntity.recentKineticEnemies`: when each player (a guest, or the
     /// window's own) last stabbed each entity this use.
     stabbed: HashMap<(Option<u32>, u32), i64>,
+    /// The `stabbed` keys this use stabbed on a projectile: the spear_mobs
+    /// trigger counts only living entities among the stabbed.
+    stabbed_projectiles: HashSet<(Option<u32>, u32)>,
     /// The other players the acting player's spear can reach this turn,
     /// taken from the hub before it (`spear_players`).
     stab_players: Vec<spear_players::StabPlayer>,
@@ -3648,6 +3688,29 @@ impl Game<'_> {
     /// rule skips holds none), its forced chunks and its portal tickets. A game
     /// with neither a server nor a player (the headless fixtures) ticks
     /// everywhere.
+    /// A dedicated server's terrain in two tiers (terrain_tiers.rs): the columns of its level
+    /// that simulation can't reach (no chunk within one of them is `FULL` or better on the
+    /// simulation track) pack their block words, a few a tick, and unpack when it can again.
+    /// `HORIZON_TERRAIN_TIERS=0` keeps every column as it is.
+    fn tier_terrain(&mut self) {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !self.is_dedicated_server()
+            || !*ON.get_or_init(|| std::env::var("HORIZON_TERRAIN_TIERS").as_deref() != Ok("0"))
+        {
+            return;
+        }
+        let levels = self.tickets.levels();
+        let reach = |x: i32, z: i32| {
+            (-1..=1).any(|dz| {
+                (-1..=1).any(|dx| {
+                    levels.simulation_level(x.saturating_add(dx), z.saturating_add(dz))
+                        <= horizon_client::ticket_levels::FULL
+                })
+            })
+        };
+        self.terrain_tiers
+            .tick(self.ticks, &mut self.world.chunks, reach);
+    }
     fn update_chunk_tickets(&mut self) {
         let rule = self
             .ui
@@ -4277,6 +4340,11 @@ impl Game<'_> {
                 LevelEvent::BlockEvent {
                     pos, kind: "golem", ..
                 } => self.check_golem_spawn([pos.x, pos.y, pos.z])?,
+                LevelEvent::BlockEvent {
+                    pos,
+                    kind: "wither",
+                    ..
+                } => self.check_wither_spawn([pos.x, pos.y, pos.z])?,
                 LevelEvent::BlockEvent {
                     pos,
                     kind: "command_block",
@@ -5187,6 +5255,7 @@ impl Game<'_> {
                 .bool_at(horizon_client::gamerules::vanilla::TNT_EXPLODES),
         );
         self.update_chunk_tickets();
+        horizon_client::spans::time("tier_terrain", || self.tier_terrain());
         self.score_destroyed_entities();
         // Prime sculk trackers before any entity moves this tick (see
         // `sculk_prime_if_listening`): a listener that arrived between
@@ -6543,10 +6612,16 @@ impl Game<'_> {
         self.applied_far_distance = 0;
         // Dropped before forgetting the cache, or the bundle outlives the world.
         self.end.set_locator(None);
-        horizon_client::vanillagen::forget_shared_data();
-        horizon_client::structure_blocks::forget_loot_data();
-        world_loading::world_data_released();
-        horizon_client::light::release_scratch();
+        if !self.options.split_guest {
+            growth::forget_live_features(&self.res);
+            horizon_client::vanillagen::forget_shared_data();
+            horizon_client::structure_blocks::forget_loot_data();
+            world_loading::world_data_released();
+            horizon_client::light::release_scratch();
+            if self.integrated.is_none() && self.remote.is_none() && self.world.chunks.is_empty() {
+                horizon_client::chunk::clear_shared_uniform();
+            }
+        }
         horizon_threads::release_everywhere();
     }
     fn finish_close_world(&mut self) -> Result<()> {
@@ -6743,13 +6818,24 @@ impl Game<'_> {
 
     /// What `BlockTransformer.transformBlock` would do with a held axe, hoe
     /// or shovel on the block at `pos`, without doing it: the new state, its
-    /// sound, loot table, the durability it costs, its particle and its
-    /// transform type.
+    /// sound, loot table, the durability it costs, its particle, its
+    /// transform type, the loot's drop strategy, whether using it consumes
+    /// it, and whether the new state is adjusted to its neighbours.
     pub(super) fn block_transform(
         &self,
         stack: &ItemStack,
         hit: &Hit,
-    ) -> Option<(BlockStateId, String, Option<String>, u32, String, String)> {
+    ) -> Option<(
+        BlockStateId,
+        String,
+        Option<String>,
+        u32,
+        String,
+        String,
+        String,
+        bool,
+        bool,
+    )> {
         let blocking = self
             .offhand
             .as_ref()
@@ -6773,7 +6859,17 @@ impl Game<'_> {
         stack: &ItemStack,
         hit: &Hit,
         context: TransformContext<'_>,
-    ) -> Option<(BlockStateId, String, Option<String>, u32, String, String)> {
+    ) -> Option<(
+        BlockStateId,
+        String,
+        Option<String>,
+        u32,
+        String,
+        String,
+        String,
+        bool,
+        bool,
+    )> {
         use horizon_client::block_transform::Around;
         let TransformContext {
             world,
@@ -6846,6 +6942,9 @@ impl Game<'_> {
                 t.damage,
                 t.particle.clone(),
                 t.transform_type.clone(),
+                t.drop_strategy.clone(),
+                t.consume_on_use,
+                t.update_from_neighbors,
             )
         };
         let mapped = self.axe_mapped(id, block);
@@ -6899,16 +6998,57 @@ impl Game<'_> {
     fn use_block_transformer(&mut self, stack: &ItemStack, hit: &Hit) -> Result<bool> {
         let pos = hit.pos;
         let face = hit.face;
-        let Some((new, sound, loot, damage, particle, transform_type)) =
-            self.block_transform(stack, hit)
+        let Some((
+            new,
+            sound,
+            loot,
+            damage,
+            particle,
+            transform_type,
+            drop_strategy,
+            consume_on_use,
+            update_from_neighbors,
+        )) = self.block_transform(stack, hit)
         else {
             return Ok(false);
         };
-        // BlockTransformer.transformBlock: ITEM_USED_ON_BLOCK before the swap.
+        // BlockTransformer.transformBlock: ITEM_USED_ON_BLOCK before the swap,
+        // the provided state adjusted to its neighbours when asked, then the
+        // loot table's drops, all before the block changes.
         self.trigger_block("minecraft:item_used_on_block", pos, stack);
-        // A loot table drops on the clicked face, before the block changes.
-        if loot.as_deref() == Some("minecraft:till/rooted_dirt") {
-            self.pop_resource_from_face(pos, face, ItemStack::new("minecraft:hanging_roots", 1));
+        let new = if update_from_neighbors {
+            self.with_level(|b, level, ticks| {
+                b.update_from_neighbour_shapes(
+                    level,
+                    ticks,
+                    BlockPos::new(pos[0], pos[1], pos[2]),
+                    new,
+                )
+            })
+        } else {
+            new
+        };
+        if let Some(table) = &loot {
+            let state = self.world.block(pos[0], pos[1], pos[2]);
+            let mut drops = self.sequence_loot_block(table, table, Some(stack), state);
+            let origin = pos.map(|c| f64::from(c) + 0.5);
+            let player = Some(self.native_acting_id());
+            self.native_use_drops(
+                table,
+                origin,
+                Some((pos, state)),
+                None,
+                player,
+                Some(stack),
+                &mut drops,
+            );
+            for drop in drops {
+                if drop_strategy == "clicked_face" {
+                    self.pop_resource_from_face(pos, face, drop);
+                } else {
+                    self.pop_resource(pos, drop);
+                }
+            }
         }
         let old = self.world.block(pos[0], pos[1], pos[2]);
         self.level_set(pos, new)?;
@@ -6925,7 +7065,21 @@ impl Game<'_> {
         self.play_block_use_sound(&sound, at, 1.0);
         // ItemStack.useOn: a use that acted counts as one of the item.
         self.award_stat("used", &stack.item, 1);
-        self.damage_held(damage);
+        // BlockTransformer.transformBlock: a stackable held stack is consumed
+        // (one, or none when the transform is not consumed on use) instead of
+        // hurt; any other stack takes the transform's damage in the acting
+        // hand.
+        let items = self.items();
+        let info = items.get(&stack.item);
+        let stackable = stack.max_stack_size(items) > 1
+            && !(items.stack_max_damage(stack) > 0 && stack.effective_damage(info) > 0);
+        if stackable {
+            if consume_on_use {
+                self.consume_held();
+            }
+        } else {
+            self.damage_held_in_slot(damage, self.acting_hand_slot());
+        }
         self.post_block_game_event("minecraft:block_change", pos, self.sculk_actor(), Some(new));
         if transform_type == "copper_chest" {
             self.transform_copper_chest_neighbour(pos, old, &particle);
@@ -7818,7 +7972,15 @@ impl Game<'_> {
                     .player
                     .as_ref()
                     .is_none_or(|p| p.health.dead_or_dying());
-            if wake_immediately || (self.screen != Screen::Chat && self.keys.held(Mapping::Sneak)) {
+            // `Player.tick` (server side): a bed still standing whose bed
+            // rule no longer lets the sleeper sleep stops the sleep without
+            // the immediate fade, ahead of the living-entity continuation
+            // check. A missing bed stays the immediate wake above.
+            let bed_rule_refuses = !bed_gone && !self.bed_can_sleep_now(head);
+            if wake_immediately
+                || bed_rule_refuses
+                || (self.screen != Screen::Chat && self.keys.held(Mapping::Sneak))
+            {
                 self.wake_up(wake_immediately, true);
                 return;
             }
@@ -7958,6 +8120,11 @@ impl Game<'_> {
                     ),
                 );
                 map.insert("Air".into(), horizon_core::nbt::Tag::Short(p.air as i16));
+                // Entity.saveWithoutId: the live portal cooldown, as for Fire/Air.
+                map.insert(
+                    "PortalCooldown".into(),
+                    horizon_core::nbt::Tag::Int(self.portals.player.cooldown),
+                );
                 // Entity.saveWithoutId: the `Invulnerable` flag always, its
                 // `invulnerable_time` window only while open, like a mob's
                 // save (arismoko/horizon#916).
@@ -8604,7 +8771,10 @@ impl Game<'_> {
         });
         let sequence_roll = self.sequence_frame_roll.take();
         self.posed_roll = if mod_camera && view.is_some() {
-            sequence_roll.unwrap_or_else(|| self.native_camera_roll_now(camera_alpha as f32))
+            self.control_camera
+                .and_then(|camera| camera.roll)
+                .or(sequence_roll)
+                .unwrap_or_else(|| self.native_camera_roll_now(camera_alpha as f32))
         } else {
             0.0
         };
@@ -9295,6 +9465,8 @@ impl Game<'_> {
         let glowing = std::mem::take(self.glowing_vertices.get_mut());
         let shadow_only = std::mem::take(self.shadow_only_vertices.get_mut());
         let skin = std::mem::take(self.skin_frame.get_mut());
+        let shader_game_time =
+            horizon_client::gfx::shader_game_time(self.world.game_time, alpha as f32);
         let frame = Frame {
             weather: &weather,
             weather_time: horizon_client::weather::Time::new(self.world.game_time, alpha as f32),
@@ -9414,7 +9586,7 @@ impl Game<'_> {
             pack: pack_inputs,
             border,
             game_time: self.world.game_time as f32,
-            shader_game_time: ((self.world.game_time % 24000) as f32 + alpha as f32) / 24000.0,
+            shader_game_time,
             crumbling_sprite: frame_geometry::crumbling_sprite(&self.gui.atlas.sprites),
             end_portal_sprites: ["environment/end_sky", "entity/end_portal/end_portal"].map(|n| {
                 self.gui
@@ -9448,7 +9620,7 @@ impl Game<'_> {
                         (camera.y.floor() - camera.y) as f32,
                         (camera.z.floor() - camera.z) as f32,
                     ],
-                    game_time: ((self.world.game_time % 24000) as f32 + alpha as f32) / 24000.0,
+                    game_time: shader_game_time,
                     ..Default::default()
                 },
             },
@@ -9530,7 +9702,12 @@ impl Game<'_> {
         if !transient_overlay && self.reuse_hud(&mut hud, size) {
             return hud;
         }
+        self.screen_state.build.clear_drawn_widgets();
+        self.screen_state.build.widget_render_canceled.set(false);
         horizon_client::spans::time("hud", || self.hud_into(size, &mut hud));
+        if transient_overlay {
+            self.screen_state.build.clear_drawn_widgets();
+        }
         self.flush_ime(&mut hud);
         self.native_gui_render_post(&mut hud, self.ui.hide_gui, self.focused);
         // A mod hiding the reload overlay drew over this frame in
@@ -10097,6 +10274,17 @@ impl Game<'_> {
                 mouse_post = None;
                 return Ok(());
             }
+            // Buttons drawn by screen_widgets also receive the pad's synthetic left press.
+            if let WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+                ..
+            } = &event
+                && self.press_screen_widget()
+            {
+                mouse_post = None;
+                return Ok(());
+            }
             self.key_focus_mouse_press(&event);
             match event {
                 WindowEvent::CloseRequested => {
@@ -10210,6 +10398,9 @@ impl Game<'_> {
                         }
                         if self.screen == Screen::WorldOptions {
                             self.world_options_drag();
+                        }
+                        if self.screen == Screen::Chat {
+                            self.chat_drag();
                         }
                         if self.screen == Screen::Creative {
                             let mut batch = HudBatch::scratch(b.gui.size);
@@ -10632,6 +10823,9 @@ impl Game<'_> {
                             self.recipe_book_release();
                         }
                         Screen::Chat if pressed && button == MouseButton::Left => self.chat_click(),
+                        Screen::Chat if !pressed && button == MouseButton::Left => {
+                            self.chat_release()
+                        }
                         Screen::Creative if pressed => {
                             self.click_creative(button == MouseButton::Right);
                         }
@@ -10888,8 +11082,10 @@ impl Game<'_> {
                         self.death_key(key)?;
                     }
                 }
-                WindowEvent::KeyboardInput { event, .. } if self.title_input_active() => {
-                    if event.state == ElementState::Pressed {
+                WindowEvent::KeyboardInput { event, .. } => {
+                    let title_press =
+                        self.dispatch_window_key(event.physical_key, event.state, event.repeat)?;
+                    if title_press {
                         if let Some(shortcut) = self.edit_shortcut(&event) {
                             self.title_shortcut(shortcut);
                             return Ok(());
@@ -10980,53 +11176,6 @@ impl Game<'_> {
                             _ => self.title_edit(event.text.as_deref(), false),
                         }
                     }
-                }
-                WindowEvent::KeyboardInput { event, .. } => {
-                    let PhysicalKey::Code(key) = event.physical_key else {
-                        return Ok(());
-                    };
-                    let pressed = event.state == ElementState::Pressed;
-                    if self.key_press_canceled(key, pressed, event.repeat) {
-                        return Ok(());
-                    }
-                    self.native_panel_key_event(
-                        key,
-                        event.state == ElementState::Pressed,
-                        event.repeat,
-                    );
-                    // Screen.keyPressed sees the physical key, repeats included.
-                    if event.state == ElementState::Pressed
-                        && self.screen == Screen::Inventory
-                        && (self.merchant_key(key) || self.recipe_book_key(key))
-                    {
-                        return Ok(());
-                    }
-                    // `Minecraft.handleKeybinds`: key.smoothCamera is clicked on a repeat too.
-                    if event.state == ElementState::Pressed
-                        && horizon_client::keybinds::key_name(key)
-                            .is_some_and(|n| self.settings.keys.get("key.smoothCamera") == n)
-                    {
-                        self.smooth_camera_action();
-                    }
-                    // `key.fullbright` is Horizon's, unbound by default: no vanilla mapping
-                    // translates it, so its press is taken here. It is not swallowed: a key it
-                    // shares with a mapping still drives that mapping, as vanilla runs every
-                    // mapping bound to a key.
-                    if event.state == ElementState::Pressed
-                        && !event.repeat
-                        && let Some(name) = horizon_client::keybinds::key_name(key)
-                    {
-                        self.fullbright_key_press(name);
-                    }
-                    // ScreenEvent.KeyPressed.Post / KeyReleased.Post: no screen arm
-                    // took the key, so the open screen's `keyPressed` returned
-                    // false; a cancel marks it handled and the game's own key
-                    // handling never sees it.
-                    if self.screen_key_post(key, event.state == ElementState::Pressed, event.repeat)
-                    {
-                        return Ok(());
-                    }
-                    self.mapped_key_event(key, event.state == ElementState::Pressed, event.repeat)?;
                 }
                 WindowEvent::RedrawRequested => {
                     horizon_client::spans::time("recover_device", || self.recover_device())?;
@@ -11120,6 +11269,7 @@ impl Game<'_> {
                         self.reconnect_when_due()?;
                         self.apply_mouse_look();
                         self.input_look(elapsed.as_secs_f32());
+                        self.advance_control_camera_path();
                         self.advance_flight();
                         self.tick_world_icon();
                     }
@@ -11234,7 +11384,7 @@ impl Game<'_> {
                             self.settings.simulation_distance,
                             self.settings.entity_distance,
                         );
-                        server.set_legacy_rules(self.settings.extras.pvp.combat.rules);
+                        self.apply_pvp_legacy_rules();
                     }
                     self.clock.end_frame(self.pause);
                     self.poll_panorama();
@@ -11345,6 +11495,61 @@ impl Game<'_> {
             self.error = Some(e.into());
             self.exit_on_error(event_loop);
         }
+    }
+
+    /// Dispatch a window key left by the screen-specific handlers. Return true
+    /// when the title needs the full event for text and edit shortcuts. A release
+    /// over the title is consumed without reaching the mappings.
+    fn dispatch_window_key(
+        &mut self,
+        physical_key: PhysicalKey,
+        state: ElementState,
+        repeat: bool,
+    ) -> Result<bool> {
+        let pressed = state == ElementState::Pressed;
+        if self.title_input_active() {
+            return Ok(pressed);
+        }
+        let PhysicalKey::Code(key) = physical_key else {
+            return Ok(false);
+        };
+        if self.key_press_canceled(key, pressed, repeat) {
+            return Ok(false);
+        }
+        self.native_panel_key_event(key, pressed, repeat);
+        // Screen.keyPressed sees the physical key, repeats included.
+        if pressed
+            && self.screen == Screen::Inventory
+            && (self.merchant_key(key) || self.recipe_book_key(key))
+        {
+            return Ok(false);
+        }
+        // `Minecraft.handleKeybinds`: key.smoothCamera is clicked on a repeat too.
+        if pressed
+            && horizon_client::keybinds::key_name(key)
+                .is_some_and(|n| self.settings.keys.get("key.smoothCamera") == n)
+        {
+            self.smooth_camera_action();
+        }
+        // `key.fullbright` is Horizon's, unbound by default: no vanilla mapping
+        // translates it, so its press is taken here. It is not swallowed: a key it
+        // shares with a mapping still drives that mapping, as vanilla runs every
+        // mapping bound to a key.
+        if pressed
+            && !repeat
+            && let Some(name) = horizon_client::keybinds::key_name(key)
+        {
+            self.fullbright_key_press(name);
+        }
+        // ScreenEvent.KeyPressed.Post / KeyReleased.Post: no screen arm
+        // took the key, so the open screen's `keyPressed` returned
+        // false; a cancel marks it handled and the game's own key
+        // handling never sees it.
+        if self.screen_key_post(key, pressed, repeat) {
+            return Ok(false);
+        }
+        self.mapped_key_event(key, pressed, repeat)?;
+        Ok(false)
     }
 }
 /// clouds.png as filled cells (`CloudRenderer.prepare`: alpha 10 or more).
@@ -11545,6 +11750,7 @@ impl<'a> Game<'a> {
             right_click_emulation: Default::default(),
             left: false,
             right: false,
+            legacy_block_suppressed: None,
             cursor: GuiPointer::default(),
             cursor_icon: horizon_client::widgets::Cursor::Arrow,
             captured: false,
@@ -11600,6 +11806,7 @@ impl<'a> Game<'a> {
             health_hud: hud_layout::HealthHud::default(),
             hud_batch: HudBatch::scratch([1, 1]),
             hud_throttle: Default::default(),
+            hotbar_items: Default::default(),
             hud_draws: Vec::new(),
             hud_glyph_scratch: HudGlyphScratch::new(),
             started: now,
@@ -11690,6 +11897,7 @@ impl<'a> Game<'a> {
             world_spawn_pending: false,
             spawn_spiral: Default::default(),
             player_spawn: None,
+            pending_spawns: Vec::new(),
             spawn_wait: Vec::new(),
             mobs: Default::default(),
             stand_states: Default::default(),
@@ -11748,6 +11956,7 @@ impl<'a> Game<'a> {
             level_up_sound: Default::default(),
             swing: Default::default(),
             swings_started: 0,
+            host_swings_sent: 0,
             predicted_swings: 0,
             heights: Default::default(),
             sway: Default::default(),
@@ -11800,6 +12009,7 @@ impl<'a> Game<'a> {
             tick_scratch: TickScratch::default(),
             tick_chunks: Default::default(),
             tickets: Default::default(),
+            terrain_tiers: Default::default(),
             random_tick_sections: Default::default(),
             postprocess_ready: Default::default(),
             level_events: Vec::new(),
@@ -11820,6 +12030,7 @@ impl<'a> Game<'a> {
             glow_map_frame_model: prepared.glow_map_frame_model,
             armor_stands: Default::default(),
             location_equipment: Default::default(),
+            force_location_effects: false,
             cushions: Default::default(),
             others: Default::default(),
             armor_stand_assets: prepared.armor_stand_assets,
@@ -11944,6 +12155,7 @@ impl<'a> Game<'a> {
             pending_bench: None,
             flight: None,
             control_camera: None,
+            control_camera_path: Default::default(),
             ui_wait: Default::default(),
             events: Default::default(),
             input_trace: Default::default(),
@@ -11959,6 +12171,7 @@ impl<'a> Game<'a> {
             frame_graph: Default::default(),
             extras: Default::default(),
             pvp: Default::default(),
+            legacy_combat: std::cell::Cell::new(false),
             mods: mod_sources,
             mod_jobs: Default::default(),
             recipe_tables: Default::default(),
@@ -12071,6 +12284,7 @@ impl<'a> Game<'a> {
             lan_critical_hits: Vec::new(),
             lan_kinetic_hits: Vec::new(),
             stabbed: HashMap::new(),
+            stabbed_projectiles: HashSet::new(),
             stab_players: Vec::new(),
             player_stabs: Vec::new(),
             known_movement: Vec3::ZERO,
