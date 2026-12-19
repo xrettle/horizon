@@ -40,22 +40,31 @@ jobs:
 
           git fetch --no-tags https://github.com/horizon-rust/horizon.git main
           upstream=$(git rev-parse FETCH_HEAD)
+          last_upstream=""
+          if [[ -f .github/offline-upstream-sha.txt ]]; then
+            last_upstream=$(tr -d '[:space:]' < .github/offline-upstream-sha.txt)
+          fi
 
-          if ! git merge-base --is-ancestor "$upstream" HEAD; then
-            if ! git merge --no-edit "$upstream"; then
-              conflicts=$(git diff --name-only --diff-filter=U)
-              echo "Resolving merge conflicts cleanly with upstream + offline hooks:"
-              echo "$conflicts"
-              for f in $conflicts; do
-                if git cat-file -e "$upstream:$f" 2>/dev/null; then
-                  git checkout "$upstream" -- "$f"
-                else
-                  git rm -f -- "$f"
-                fi
-              done
-              python3 tools/ci/apply_offline_hooks.py --apply
-              git add -A
-              git commit --no-edit
+          if [[ "$last_upstream" != "$upstream" ]]; then
+            # Replace tree with upstream cleanly as a single-parent sync commit while
+            # keeping .github/workflows/ untouched so GITHUB_TOKEN can always push.
+            git read-tree --reset -u "$upstream"
+            git diff --name-only --diff-filter=A "$old" "$upstream" -- .github/workflows | while IFS= read -r wf; do
+              if [[ -n "$wf" ]]; then
+                git rm --quiet -- "$wf"
+              fi
+            done
+            git checkout "$old" -- .github/workflows launcher/src/offline.rs tools/ci/apply_offline_hooks.py
+            printf '%s\n' "$upstream" > .github/offline-upstream-sha.txt
+            python3 tools/ci/apply_offline_hooks.py --apply
+            git add -A
+            wf_diff=$(git diff --cached --name-only "$old" -- .github/workflows || true)
+            if [[ -n "$wf_diff" ]]; then
+              echo "::error::Refusing to modify .github/workflows under GITHUB_TOKEN: $wf_diff"
+              exit 1
+            fi
+            if ! git diff --cached --quiet; then
+              git commit -m "Sync upstream horizon-rust/horizon@${upstream:0:9} with offline hooks"
             fi
           fi
 
@@ -145,7 +154,12 @@ jobs:
       - name: Push updated main and offline branches
         if: steps.sync.outputs.changed == 'true' || steps.sync.outputs.sync_offline == 'true'
         run: |
-          git push origin HEAD:refs/heads/main
+          set -euo pipefail
+          if ! push_out=$(git push origin HEAD:refs/heads/main 2>&1); then
+            echo "$push_out"
+            echo "::error::$(printf '%s' "$push_out" | tr '\n' ' ' | cut -c1-400)"
+            exit 1
+          fi
           git fetch origin refs/heads/offline:refs/remotes/origin/offline || true
           if git rev-parse -q --verify refs/remotes/origin/offline >/dev/null; then
             git push --force-with-lease=refs/heads/offline:refs/remotes/origin/offline origin HEAD:refs/heads/offline
