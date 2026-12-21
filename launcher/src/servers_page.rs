@@ -80,6 +80,8 @@ pub(super) enum Field {
     DeleteServer,
     /// Settings' accent as hex (`themes_page.rs`).
     AccentHex,
+    /// Settings' offline player name (`glass_account.rs`).
+    OfflineName,
     /// The Shop's gift recipient (`wardrobe_page/shop/basket.rs`).
     ShopGift,
     /// The Wardrobe's search through what the player owns (`wardrobe_page.rs`).
@@ -1055,6 +1057,7 @@ impl Launcher {
                         Field::InstanceModsFilter
                             | Field::ConsoleSearch
                             | Field::WardrobeSearch
+                            | Field::OfflineName
                             | Field::Motd
                             | Field::Port
                             | Field::Token
@@ -1112,6 +1115,7 @@ impl Launcher {
                             Field::InstanceModsFilter
                                 | Field::ConsoleSearch
                                 | Field::WardrobeSearch
+                                | Field::OfflineName
                                 | Field::AccentHex
                                 | Field::Motd
                                 | Field::Port
@@ -1257,6 +1261,7 @@ impl Launcher {
             }
             Field::MemoryLimit => self.memory_enter(),
             Field::ShopGift => self.shop.find_soon = true,
+            Field::OfflineName => self.save_offline_name(),
             Field::ServerName | Field::ServerAddress => self.add_server(),
         }
     }
@@ -1293,7 +1298,10 @@ impl Launcher {
 
     /// A player's face, from the default skin their UUID picks (the server knows no other).
     pub(super) fn head(&mut self, uuid: &str, size: f32) -> Div {
-        let resources = servers::game_files(&servers::runtime_root(), "26.3");
+        let resources = servers::game_files(
+            &servers::runtime_root(),
+            horizon_platform::version::VERSION_ID,
+        );
         let face = self
             .servers
             .faces
@@ -1412,8 +1420,7 @@ impl Launcher {
         {
             page = page.child(self.problem_notice(p, cx));
         }
-        // The banner, with a "Hide" once it has been on screen a while: hiding it hides the
-        // sidebar's card too, for good. Nothing at all once hidden.
+        // The banner, with a "Hide" once it has been on screen a while. Nothing at all once hidden.
         let partner = (!self.settings.partner_hidden).then(|| {
             let mut slot = div().relative().w(px(600.)).child(super::partner::banner(
                 "partner-servers",
