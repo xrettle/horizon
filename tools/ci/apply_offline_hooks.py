@@ -9,6 +9,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import json
 from pathlib import Path
 import re
 import sys
@@ -49,6 +50,28 @@ def apply_or_check_hook(
         return
     path.write_text(new_text, encoding="utf-8")
     print(f"Applied offline hook {marker!r} to {rel}")
+
+
+def ensure_json_entries(
+    rel: str,
+    entries: dict[str, str],
+    apply: bool,
+    errors: list[str],
+) -> None:
+    path = ROOT / rel
+    if not path.is_file():
+        errors.append(f"missing file: {rel}")
+        return
+    data = json.loads(path.read_text(encoding="utf-8"))
+    missing = {k: v for k, v in entries.items() if k not in data}
+    if not missing:
+        return
+    if not apply:
+        errors.append(f"{rel}: missing {len(missing)} offline i18n entries: {sorted(missing)}")
+        return
+    data.update(missing)
+    path.write_text(json.dumps(data, indent=2, ensure_ascii=False, sort_keys=True) + "\n", encoding="utf-8")
+    print(f"Applied {len(missing)} offline i18n entries to {rel}")
 
 
 def run(apply: bool) -> int:
@@ -941,6 +964,38 @@ impl Launcher {
             )
     }
 }''',
+        apply,
+        errors,
+    )
+
+    offline_i18n_zh = {
+        "Arms": "手臂",
+        "Cape": "披风",
+        "Cape removed.": "披风已移除。",
+        "Cape updated.": "披风已更新。",
+        "Choose cape…": "选择披风…",
+        "Choose skin…": "选择皮肤…",
+        "Front": "正面",
+        "Offline profile": "离线配置文件",
+        "Offline profile · local & offline servers": "离线配置文件 · 本地与离线服务器",
+        "Player name": "玩家名称",
+        "Reset": "重置",
+        "Reset to default skin.": "已重置为默认皮肤。",
+        "Saved.": "已保存。",
+        "Skin updated.": "皮肤已更新。",
+        "Switched to Classic arms.": "已切换为经典手臂。",
+        "Switched to Slim arms.": "已切换为纤细手臂。",
+        "Your name is sent to offline servers. Your custom skin and cape stay saved across launches and updates.": "您的名称会发送到离线服务器。自定义皮肤和披风会在启动和更新后保持保存。",
+    }
+    ensure_json_entries(
+        "launcher/lang/en.json",
+        {k: k for k in offline_i18n_zh},
+        apply,
+        errors,
+    )
+    ensure_json_entries(
+        "launcher/lang/zh.json",
+        offline_i18n_zh,
         apply,
         errors,
     )
