@@ -6,6 +6,15 @@ on:
         description: Optional explicit tag (e.g. launcher@0.2.111)
         type: string
         default: ''
+      macos_runner:
+        description: GitHub-hosted macOS runner (macos-15-intel avoids ARM64 queue timeouts)
+        type: choice
+        default: macos-15-intel
+        options:
+          - macos-15-intel
+          - macos-26-intel
+          - macos-15
+          - macos-26
 permissions:
   contents: read
 concurrency:
@@ -24,6 +33,8 @@ jobs:
       tag: ${{ steps.tag.outputs.tag }}
       version: ${{ steps.tag.outputs.version }}
       head: ${{ steps.tag.outputs.head }}
+      macos_runner: ${{ steps.tag.outputs.macos_runner }}
+      macos_on_intel: ${{ steps.tag.outputs.macos_on_intel }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -34,6 +45,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           EXPLICIT_TAG: ${{ inputs.tag }}
+          MACOS_RUNNER_INPUT: ${{ inputs.macos_runner }}
         run: |
           set -euo pipefail
           python3 tools/ci/apply_offline_hooks.py --check
@@ -72,10 +84,18 @@ jobs:
           PY
           )
           version=${tag#launcher@}
+          macos_runner="${MACOS_RUNNER_INPUT:-macos-15-intel}"
+          case "$macos_runner" in
+            macos-15-intel|macos-26-intel) macos_on_intel=true ;;
+            macos-15|macos-26) macos_on_intel=false ;;
+            *) echo "::error::unsupported macos_runner: $macos_runner"; exit 1 ;;
+          esac
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "head=$head" >> "$GITHUB_OUTPUT"
-          echo "### Releasing $tag at ${head:0:9}" >> "$GITHUB_STEP_SUMMARY"
+          echo "macos_runner=$macos_runner" >> "$GITHUB_OUTPUT"
+          echo "macos_on_intel=$macos_on_intel" >> "$GITHUB_OUTPUT"
+          echo "### Releasing $tag at ${head:0:9} (macOS runner: $macos_runner)" >> "$GITHUB_STEP_SUMMARY"
 
   build:
     needs: decide
@@ -90,13 +110,12 @@ jobs:
             asset: horizon-launcher-linux-x86_64.tar.gz
             binary: horizon-launcher
           - name: macos
-            os: macos-15
+            mac: true
             asset: horizon-launcher-macos-arm64.zip
             binary: horizon-launcher
             mac_arch: arm64
           - name: macos-x64
-            os: macos-15
-            target: x86_64-apple-darwin
+            mac: true
             asset: horizon-launcher-macos-x64.zip
             binary: horizon-launcher
             mac_arch: x64
@@ -115,11 +134,21 @@ jobs:
             pe_arch: arm64
             setup_asset: horizon-launcher-setup-arm64.exe
             rustflags: -C target-feature=+crt-static
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.mac && needs.decide.outputs.macos_runner || matrix.os }}
     timeout-minutes: 60
     env:
       RUSTFLAGS: ${{ matrix.rustflags }}
-      BIN: ${{ matrix.target && format('target/{0}/release', matrix.target) || 'target/release' }}
+      BUILD_TARGET: >-
+        ${{ matrix.target
+            || (matrix.name == 'macos' && needs.decide.outputs.macos_on_intel == 'true' && 'aarch64-apple-darwin')
+            || (matrix.name == 'macos-x64' && needs.decide.outputs.macos_on_intel != 'true' && 'x86_64-apple-darwin')
+            || '' }}
+      ARM64_ON_INTEL: ${{ matrix.name == 'macos' && needs.decide.outputs.macos_on_intel == 'true' && 'yes' || '' }}
+      BIN: >-
+        ${{ matrix.target && format('target/{0}/release', matrix.target)
+            || (matrix.name == 'macos' && needs.decide.outputs.macos_on_intel == 'true' && 'target/aarch64-apple-darwin/release')
+            || (matrix.name == 'macos-x64' && needs.decide.outputs.macos_on_intel != 'true' && 'target/x86_64-apple-darwin/release')
+            || 'target/release' }}
       HORIZON_LAUNCHER_VERSION: ${{ needs.decide.outputs.version }}
       HORIZON_LAUNCHER_TAG: ${{ needs.decide.outputs.tag }}
     defaults:
@@ -135,11 +164,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
         with:
           toolchain: stable
-          targets: ${{ matrix.target || '' }}
+          targets: >-
+            ${{ matrix.target
+                || (matrix.name == 'macos' && needs.decide.outputs.macos_on_intel == 'true' && 'aarch64-apple-darwin')
+                || (matrix.name == 'macos-x64' && needs.decide.outputs.macos_on_intel != 'true' && 'x86_64-apple-darwin')
+                || '' }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           workspaces: launcher
-          shared-key: offline-launcher-${{ matrix.name }}
+          shared-key: offline-launcher-${{ matrix.name }}${{ matrix.mac && format('-{0}', needs.decide.outputs.macos_runner) || '' }}
       - name: Linux libraries GPUI and gilrs link to
         if: runner.os == 'Linux'
         run: |
@@ -174,13 +207,14 @@ jobs:
           export HORIZON_LAUNCHER_CLIPBOARD="$scratch/clipboard"
           export HORIZON_LAUNCHER_DESKTOP="$scratch/desktop"
           export HORIZON_LAUNCHER_NO_SELF_UPDATE=1 HORIZON_NO_AUDIO=1
-          cargo test --release --locked ${{ matrix.target && format('--target {0}', matrix.target) || '' }} ${LAUNCHER_FEATURES:+--features "$LAUNCHER_FEATURES"}
+          cargo test --release --locked ${BUILD_TARGET:+--target "$BUILD_TARGET"} ${LAUNCHER_FEATURES:+--features "$LAUNCHER_FEATURES"} ${ARM64_ON_INTEL:+--no-run}
       - name: Build launcher
-        run: cargo build --release --locked ${{ matrix.target && format('--target {0}', matrix.target) || '' }} ${LAUNCHER_FEATURES:+--features "$LAUNCHER_FEATURES"}
+        run: cargo build --release --locked ${BUILD_TARGET:+--target "$BUILD_TARGET"} ${LAUNCHER_FEATURES:+--features "$LAUNCHER_FEATURES"}
       - name: Verify Windows executable architecture
         if: runner.os == 'Windows'
         run: python ../tools/check_pe_arch.py "${{ matrix.pe_arch }}" "$BIN/${{ matrix.binary }}"
       - name: Verify version output
+        if: matrix.name != 'macos' || needs.decide.outputs.macos_on_intel != 'true'
         run: |
           out=$("$BIN/${{ matrix.binary }}" --version)
           echo "$out"
@@ -194,6 +228,7 @@ jobs:
                    [[ -z "$others" ]] || { echo "::error::links $others"; exit 1; } ;;
           esac
       - name: Smoke test
+        if: matrix.name != 'macos' || needs.decide.outputs.macos_on_intel != 'true'
         env:
           HORIZON_LAUNCHER_NO_SELF_UPDATE: '1'
           HORIZON_GITHUB_TOKEN: ${{ github.token }}
