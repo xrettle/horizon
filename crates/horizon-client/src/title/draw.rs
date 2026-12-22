@@ -335,7 +335,6 @@ impl Title {
     }
     /// [`Title::draw`] with the item models, which draw the item icons of the
     /// Superflat screens the way `GuiGraphicsExtractor.item` does.
-    #[allow(clippy::too_many_arguments)]
     pub fn draw_with_items(
         &self,
         atlas: &HudAtlas,
@@ -348,6 +347,14 @@ impl Title {
         decorate_server_row: Option<&mut crate::multiplayer::DecorateServerRow<'_>>,
     ) {
         let (w, h) = (batch.width.ceil(), batch.height.ceil());
+        let drawing_main = matches!(self.mode, Mode::Main)
+            && self.rules.borrow().is_none()
+            && !self.preparing
+            && self.confirm_experiments.borrow().is_none()
+            && self.experiments.borrow().is_none();
+        if !drawing_main {
+            self.pause_edition_timer();
+        }
         if self.rules.borrow().is_some() {
             self.rules
                 .borrow()
@@ -403,11 +410,12 @@ impl Title {
         match &self.mode {
             Mode::Main => {
                 phases(crate::screen_draw::RenderPhase::Background, batch);
-                if self.title_banner_parallax.get()
+                if self.title_banner_mode.get().active()
                     && crate::options_ui::HORIZON_EXTRAS.load(std::sync::atomic::Ordering::Relaxed)
                 {
                     self.draw_main_logo(atlas, batch, w, h, cursor);
                 } else {
+                    self.pause_edition_timer();
                     draw_logo(atlas, batch, w);
                 }
                 if let Some(splash) = self.splash_text(hide_splash) {

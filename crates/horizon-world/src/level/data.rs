@@ -14,6 +14,7 @@ use crate::{
 pub(crate) use cache::keyed as keyed_snapshots;
 use horizon_core::fast_hash::FxHashMap;
 use horizon_core::geometry::{Aabb, Direction, ShapeOp, Vec3, VoxelShape};
+use horizon_core::interned_table::{Interned, InternedBuilder, InternedTable};
 use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
@@ -86,10 +87,40 @@ pub struct StateFacts {
     pub hardness: f32,
     /// Original properties reaction, retained when a reload removes an override.
     pub push: PushReaction,
-    pub(crate) resolved_push: super::piston_reactions::CachedReaction,
     pub instrument: u8,
     /// Index into `Behaviours::shapes`, or -1 for an uncached (dynamic) shape.
     pub shape: i32,
+}
+
+impl Interned for StateFacts {
+    type Key = (u32, u32, u32, u32, FluidState, [u8; 4], u32, i32);
+    fn key(&self) -> Self::Key {
+        // Every field is named, so a field added to the row is a compile error
+        // here until it is part of the key.
+        let Self {
+            flags,
+            sturdy,
+            weak,
+            strong,
+            fluid,
+            emission,
+            dampening,
+            hardness,
+            push,
+            instrument,
+            shape,
+        } = self;
+        (
+            *flags,
+            *sturdy,
+            *weak,
+            *strong,
+            *fluid,
+            [*emission, *dampening, *push as u8, *instrument],
+            hardness.to_bits(),
+            *shape,
+        )
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -242,6 +273,10 @@ pub struct BlockData {
     pub sounds: Arc<Sounds>,
     pub item: Arc<str>,
     pub dynamic_shape: bool,
+    /// `BlockBehaviour.Properties.noLootTable()` (26.3: `BlockBehaviour.drops`
+    /// is `Optional.empty()`): destroying or dropping the block asks for no
+    /// loot table and drops nothing.
+    pub no_loot: bool,
 }
 impl BlockData {
     pub fn is(&self, class: Class) -> bool {
@@ -250,6 +285,37 @@ impl BlockData {
     pub fn implements(&self, interface: Interface) -> bool {
         self.interfaces & interface.mask() != 0
     }
+}
+
+/// Vanilla 26.3 blocks built with `BlockBehaviour.Properties.noLootTable()`:
+/// their `BlockBehaviour.drops` is `Optional.empty()`, so `BlockBehaviour.getDrops`
+/// returns an empty list without consulting the loot-table registry.
+fn is_no_loot_block(name: &str) -> bool {
+    matches!(
+        name,
+        "minecraft:air"
+            | "minecraft:bedrock"
+            | "minecraft:water"
+            | "minecraft:lava"
+            | "minecraft:piston_head"
+            | "minecraft:moving_piston"
+            | "minecraft:end_portal"
+            | "minecraft:end_portal_frame"
+            | "minecraft:command_block"
+            | "minecraft:barrier"
+            | "minecraft:light"
+            | "minecraft:end_gateway"
+            | "minecraft:repeating_command_block"
+            | "minecraft:chain_command_block"
+            | "minecraft:structure_void"
+            | "minecraft:void_air"
+            | "minecraft:cave_air"
+            | "minecraft:bubble_column"
+            | "minecraft:structure_block"
+            | "minecraft:jigsaw"
+            | "minecraft:test_block"
+            | "minecraft:test_instance_block"
+    )
 }
 
 /// Item-to-block placement bindings (BlockItem and its subclasses).
@@ -988,7 +1054,7 @@ fn build_with_gameplay<G: GameplayStateSource>(
         .collect();
 
     // Per-state facts.
-    let mut facts = Vec::with_capacity(table.state_count());
+    let mut facts = InternedBuilder::with_capacity(table.state_count());
     for (id, (exported, game)) in states_json.iter().zip(gameplay_states).enumerate() {
         let row = exported
             .as_array()
@@ -1015,7 +1081,6 @@ fn build_with_gameplay<G: GameplayStateSource>(
             _ => PushReaction::PushPull,
         };
         facts.push(StateFacts {
-            resolved_push: super::piston_reactions::CachedReaction::new(push),
             flags,
             sturdy: int(0) as u32,
             weak: int(5) as u32,
@@ -1197,6 +1262,7 @@ fn build_with_gameplay<G: GameplayStateSource>(
                 json["item"].as_str().unwrap_or("minecraft:air"),
             ),
             dynamic_shape: json["dynamic_shape"].as_bool().unwrap_or(false),
+            no_loot: is_no_loot_block(name),
         });
     }
 
@@ -1259,6 +1325,11 @@ fn build_with_gameplay<G: GameplayStateSource>(
 
     let potted_by_content = potted_by_content(&blocks, &table);
     let liquid_blocks = FluidBlockBindings::new(registry)?;
+    let facts = facts.finish();
+    let resolved_push = facts
+        .iter()
+        .map(|fact| super::piston_reactions::CachedReaction::new(fact.push))
+        .collect();
     let mut dynamic = HashMap::new();
     for (id, fact) in facts.iter().enumerate() {
         if fact.shape < 0 {
@@ -1278,6 +1349,7 @@ fn build_with_gameplay<G: GameplayStateSource>(
         all_tags,
         hot_tags,
         facts,
+        resolved_push,
         shapes,
         shape_info,
         fluid_tags,

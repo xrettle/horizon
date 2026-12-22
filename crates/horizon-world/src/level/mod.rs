@@ -1567,7 +1567,10 @@ pub struct Behaviours {
     pub tags: Tags,
     all_tags: HashMap<String, Arc<data::BlockSet>>,
     hot_tags: HotTags,
-    facts: Vec<StateFacts>,
+    /// Per state, equal rows kept once (see [`horizon_core::interned_table`]).
+    facts: horizon_core::interned_table::InternedTable<StateFacts>,
+    /// Per state, the reaction a piston reads: the facts' `push`, or a part's answer.
+    resolved_push: Vec<piston_reactions::CachedReaction>,
     shapes: Vec<VoxelShape>,
     shape_info: Vec<data::ShapeInfo>,
     pub fluid_tags: data::FluidTags,
@@ -1833,7 +1836,6 @@ impl Behaviours {
     /// steps: `will_destroy` is the state they hand on to `Block.playerWillDestroy` (the original
     /// tripwire that shears disarmed in the world, a decorated pot cracked), which its particles
     /// and `block_destroy` game event carry instead of the block now in the world.
-    #[allow(clippy::too_many_arguments)]
     pub fn player_destroy_block_as<L: LevelAccess + ?Sized>(
         &self,
         level: &mut L,
@@ -1942,7 +1944,6 @@ impl Behaviours {
     /// `BlockState.updateShape(level, ticks, pos, direction, neighbourPos,
     /// neighbourState, random)`: the state `state` at `pos` would take after its
     /// neighbour in `direction` became `neighbour` (ticks it requests are queued).
-    #[allow(clippy::too_many_arguments)]
     pub fn update_shape<L: LevelAccess + ?Sized>(
         &self,
         level: &mut L,
@@ -2233,6 +2234,14 @@ impl Behaviours {
         pos: BlockPos,
     ) -> i32 {
         self.sim(level, ticks).best_neighbor_signal(pos)
+    }
+    pub fn best_own_or_neighbor_signal<L: LevelAccess + ?Sized>(
+        &self,
+        level: &mut L,
+        ticks: &mut Ticks,
+        pos: BlockPos,
+    ) -> i32 {
+        self.sim(level, ticks).best_own_or_neighbor_signal(pos)
     }
     /// `BlockState.onProjectileHit` of a target block (`TargetBlock`) hit by
     /// a projectile at `location` on the face with normal `face`; `arrow`

@@ -184,7 +184,9 @@ impl ArmorStandAssets {
         let mut layers = HashMap::new();
         let mut player = HashMap::new();
         for slot in ["helmet", "chestplate", "leggings", "boots"] {
-            if let Some(part) = load(&format!("minecraft:player#{slot}")) {
+            if let Some(mut part) = load(&format!("minecraft:player#{slot}")) {
+                // The player's armour bends with its limbs (`set_player_pose`).
+                part.split_limbs();
                 player.insert(slot, part);
             }
             for (small, model) in [(false, "armor_stand"), (true, "armor_stand_small")] {
@@ -3107,7 +3109,6 @@ impl Game<'_> {
     /// items in the third-person contexts, and a non-armour head item on the
     /// head (`translateToHead`: down a quarter, turned, 0.625 scale). With
     /// `skin`, items that can are posed on the GPU with the stand.
-    #[allow(clippy::too_many_arguments)]
     fn armor_stand_items(
         &self,
         a: &ArmorStand,

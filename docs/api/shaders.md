@@ -176,8 +176,9 @@ so a parallax effect fades out where the geometry took over.
 
 An option's `override` has the type of its kind: `bool`, `f32`, `i32`, or `u32` for a choice (the index of the
 value). The pack holds only the manifest, the `.wgsl` files it names (each used, UTF-8, 256 KiB at most),
-`README.md`, `LICENSE` (`.md`, `.txt`) and `icon.png`, under plain paths, 8 MiB in all. A `.hshader` is built
-the same way every time (files in path order, fixed dates), so a pack's SHA-256 depends only on its files.
+`README.md`, `LICENSE` (`.md`, `.txt`) and `icon.png`, under plain paths, 8 MiB in all, and the `.bin` files its
+`[[resource]]` entries name, 64 MiB more. A `.hshader` is built the same way every time (files in path order,
+fixed dates), so a pack's SHA-256 depends only on its files.
 
 Native selections are saved as `horizon:<id>`; option values live in
 `shaderpacks/.horizon-options/<id>.txt`. Updates and file renames keep both. Existing filename
@@ -225,7 +226,8 @@ keeps drawing. What a pack works with:
   block entities, dropped and framed items, particles; `input.kind` says which), from its texture, tint, vanilla's
   shade and hurt flash, its light and a normal, with the material stage's shadow maps and coloured lights. It returns
   the material stage's `Surface`, so a pack lights both with one function. The game draws every
-  `kind` through it (0 to 4), the hand under `blend = "gamma"`; the reference lists what stays Horizon's.
+  `kind` through it (0 to 4), the hand under `blend = "gamma"` (or into the world picture before post stages under
+  `hand = "scene"`). Engine TAA and frame generation keep the hand in the overlay. The reference lists what stays Horizon's.
 - **`[frame] primaries`**: `"bt709"` (the default) or `"bt2020"`, the primaries of every colour a stage reads or
   returns. BT.2020 holds colours outside sRGB, which HDR displays show. It needs `blend = "linear"`. `Frame` says
   which in `primaries`, with that space's luminance weights in `luminance`, after `black_level`. `"bt2020"` passes
@@ -273,6 +275,7 @@ surface_albedo = true      # optional, default false: terrain (and, under `[enti
 file = "entity.wgsl"
 coverage = "engine"        # optional: engine (default) or pack, when the stage cuts or fades entities itself
 surface = true             # optional, default false: the stage gets `set_surface`, and `surface_at` reads entities too
+hand = "overlay"           # optional: overlay (default) or scene, to draw the first-person hand before post stages and bind `hand_mask`
 
 [frame]
 blend = "gamma"            # optional: gamma (default) or linear
@@ -335,6 +338,21 @@ An overlay showing what each pass draws (F3 already shows what each costs).
 
 ## Changelog
 
+- 2026-12-20: API 0.2 (change, experimental; an older 0.2 build refuses a pack past 128 options): a pack may declare
+  1024 options (was 128), room for a port of a full Iris ray-traced pack, whose camera and lens presets, colour
+  grading and cloud styles take about 810 (#25547). Every pack that passed still passes, unchanged; the 32 option
+  pages of up to 64 items each still bound what the menu lists.
+- 2026-12-20: API 0.2 (addition, experimental; an older 0.2 build refuses the key): a `[[resource]]` buffer may name
+  a `file`, a `.bin` path in the pack of exactly `buffer` bytes, raw and little-endian as WGSL reads them. The buffer
+  holds it when it is made and again whenever its `keep` clears it, in place of zeros, so a pack ships a noise volume,
+  a star catalogue or a lookup table instead of generating it. A pack's `.bin` files may take 64 MiB together,
+  besides the 8 MiB of the rest (#25550).
+- 2026-12-20: API 0.2 (addition, experimental; an older 0.2 build refuses a pack that uses it): a kept buffer's
+  `element` may be `"atomic<f32>"`, for light splatted by many invocations at once (#25315). A compute pass that writes
+  such a buffer `x` gets `x_add(i, value)`, `x_load(i)` and `x_store(i, value)` in place of the array, and a stage that
+  reads it has `array<f32>`. The add is the GPU's own where it has one (Vulkan and Metal), and a compare-and-swap loop
+  where it doesn't, as on DirectX 12: the pack's WGSL is the same on both, and `frame.has_float_atomics` tells them
+  apart. A pack without such a buffer is built from the same WGSL as before, a test holds.
 - 2026-12-19: API 0.2 (addition): `[sky] clouds` now also accepts an option id (`clouds = "<option>"`,
   keeping Minecraft's clouds while the option is non-zero) or a table (`clouds = { option = "<option>", values = [1] }`,
   keeping them when an `int` or `choice` option matches one of the listed values) (#25321). Boolean `true` and
@@ -347,6 +365,11 @@ An overlay showing what each pass draws (F3 already shows what each costs).
   (#25315). Every pack that passed still passes, unchanged; fixed-size textures stay at 32 MiB and the frame's compute
   invocations at their cap. The device still bounds each pass: the game refuses at load a buffer past the device's
   largest storage binding, resources that don't fit in video memory, or a pass binding more than the device takes.
+- 2026-12-19: API 0.2 (addition): `[entity] hand = "scene"` (`"overlay"` by default) draws the first-person hand
+  and what it holds into the world picture before the post stages with its own projection and dedicated depth
+  (leaving `scene_depth` intact), including under HDR output and `[frame] blend = "linear"`. Engine TAA and frame
+  generation keep the overlay. Raster and compute `[[post]]` passes get `hand_mask` (`texture_2d<f32>`, binding 64,
+  `R8Unorm`): `1.0` where the hand drew and `0.0` elsewhere. Without the key nothing changes (#25322).
 - 2026-12-16: API 0.2 (fix): block entities kept on the GPU (chests, signs, banners, shulker boxes and the
   other cached ones) cast into a pack's `shadow_map` like the rest of the entities, in view or not (#24899, step 5 of #14583).
   No WGSL name changes.

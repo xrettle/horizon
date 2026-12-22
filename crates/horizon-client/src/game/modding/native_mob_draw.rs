@@ -87,7 +87,7 @@ pub(in crate::game) fn begin_entity_frame() {
 /// The entity id a mod is told for a drawn mob. This window's own player is
 /// drawn from a model made for the frame (`Mob::new(0, ..)`), so it is told
 /// `own_id` instead of the model's 0; every other entity carries its own id.
-fn render_id(mob_id: u32, local: bool, own_id: i32) -> u32 {
+pub(super) fn render_id(mob_id: u32, local: bool, own_id: i32) -> u32 {
     match local {
         true if own_id != 0 => super::wire_entity_id_to_u32(own_id),
         _ => mob_id,
@@ -234,7 +234,6 @@ impl Game<'_> {
     /// nothing more this frame and its post hooks aren't asked, but for a player whose living pre
     /// alone canceled, whose `render_player_post` is asked here. Else the parts of the vanilla
     /// model the hooks hid. `hooks` is the frame's [`Game::mob_render_listened`].
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn mod_render_pre(
         &self,
         mob: &Mob,
@@ -347,7 +346,6 @@ impl Game<'_> {
     /// `entity_layer_plan`, whose answer also decided whether the draw kept its parts. `who` is
     /// set for a player, and `parts` are the humanoid parts as the vanilla draw posed them this
     /// frame, kept by it. Returns the vertex ranges of any redrawn [`mod_api::StockLayer::Wings`].
-    #[allow(clippy::too_many_arguments)]
     pub(in crate::game) fn mod_layer_geometry(
         &self,
         mob: &Mob,
@@ -372,7 +370,6 @@ impl Game<'_> {
     /// then, for a player (`who`), `render_player_post`. Asked whether or not its layers drew (a
     /// spectating player draws none). `parts` are the humanoid parts as the vanilla draw posed
     /// them this frame, kept by it.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn mod_render_post(
         &self,
         mob: &Mob,
@@ -404,7 +401,6 @@ impl Game<'_> {
     }
     /// Gives `hook` the frame of `mob` and a draw posed at its feet, whose geometry is added to
     /// `out`. `local` marks this window's own player, whose frame carries its own entity id.
-    #[allow(clippy::too_many_arguments)]
     fn mod_entity_draw(
         &self,
         mob: &Mob,

@@ -211,25 +211,6 @@ impl States {
         e.reset(id, uuid, kind);
         e
     }
-    /// The next state, retaining equipment and attribute entries for in-place replacement.
-    #[allow(dead_code)]
-    pub(crate) fn add_reusing_equipment_and_attributes(
-        &mut self,
-        id: i32,
-        uuid: u128,
-        kind: &str,
-    ) -> &mut EntityState {
-        if self.len == self.list.len() {
-            self.list.push(EntityState::default());
-        }
-        if self.len == self.resolved.len() {
-            self.resolved.push(None);
-        }
-        let e = &mut self.list[self.len];
-        self.len += 1;
-        e.reset_reusing_equipment_and_attributes(id, uuid, kind);
-        e
-    }
     pub fn push(&mut self, e: EntityState) {
         match self.list.get_mut(self.len) {
             Some(slot) => *slot = e,
@@ -1081,6 +1062,10 @@ pub struct TrackEvent {
 /// the events.
 #[derive(Default)]
 pub struct Tracker {
+    pub(super) held_moves: crate::fast_hash::FxHashMap<i32, super::hub::mob_flow::Pending>,
+    /// The newest motion and rotation packet held back per mob and packet id, with the
+    /// tick the oldest one it replaced was held on.
+    pub(super) held_latest: crate::fast_hash::FxHashMap<(i32, i32), (super::Body, u64)>,
     seen: crate::fast_hash::FxHashMap<i32, Arc<Tracked>>,
     /// A failed initial general-entity snapshot is retried on its next change,
     /// only for this tracking lifetime and connection.
@@ -1202,6 +1187,8 @@ impl Tracker {
     pub fn clear(&mut self) {
         self.verified.clear();
         self.hide_added.clear();
+        self.held_moves.clear();
+        self.held_latest.clear();
         self.pending_general_snapshots.clear();
         let events = &mut self.events;
         events.extend(self.seen.drain().map(|(entity, tracked)| TrackEvent {
@@ -1225,6 +1212,8 @@ impl Tracker {
             return false;
         };
         self.verified.clear();
+        self.held_moves.remove(&id);
+        super::hub::mob_flow::forget(&mut self.held_latest, id);
         self.pending_general_snapshots.remove(&(id as u32));
         self.events.push(TrackEvent {
             start: false,
@@ -2111,6 +2100,16 @@ impl Entities {
                         });
                     }
                     if !removed.is_empty() {
+                        if !v.tracker.held_moves.is_empty() {
+                            for id in &removed {
+                                v.tracker.held_moves.remove(id);
+                            }
+                        }
+                        if !v.tracker.held_latest.is_empty() {
+                            for &id in &removed {
+                                super::hub::mob_flow::forget(&mut v.tracker.held_latest, id);
+                            }
+                        }
                         if !v.tracker.pending_general_snapshots.is_empty() {
                             for &id in &removed {
                                 v.tracker.pending_general_snapshots.remove(&(id as u32));
@@ -2506,9 +2505,8 @@ mod tests {
         assert_eq!(states.as_slice(), [fresh, state(5.0), state(6.0)]);
     }
 
-    /// `add_reusing_equipment_and_attributes`: the slot's equipment and attribute entries stay
-    /// alive for the next guest's in-place rewrite (and their allocations with them), while its
-    /// meta and everything else is reset; the plain `add` still clears them.
+    /// The guest reset keeps equipment and attribute entries for an in-place rewrite.
+    /// The ordinary `States::add` clears them while keeping their allocations.
     #[test]
     fn reusing_reset_keeps_equipment_and_attributes_for_the_next_guest() {
         let mut states = States::default();
@@ -2521,8 +2519,7 @@ mod tests {
         });
         e.meta.push((9, serializer::FLOAT, Value::Float(20.0)));
         let (equipment, attributes) = (e.equipment.as_ptr(), e.attributes.as_ptr());
-        states.clear();
-        let e = states.add_reusing_equipment_and_attributes(2, 7, "minecraft:player");
+        e.reset_reusing_equipment_and_attributes(2, 7, "minecraft:player");
         assert_eq!((e.id, e.uuid, e.kind.as_str()), (2, 7, "minecraft:player"));
         assert_eq!(
             e.equipment,

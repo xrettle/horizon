@@ -84,4 +84,6 @@ pub mod cache_cleanup;
 pub mod bug_report;
 
 #[cfg(test)]
+mod test_lock;
+#[cfg(test)]
 mod test_support;

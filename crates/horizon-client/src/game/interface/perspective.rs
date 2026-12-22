@@ -192,12 +192,20 @@ pub(super) fn player_type_with_document(
 }
 /// `player_type` from the document: the model and its layers from one parse.
 fn load_player_type(models: &horizon_client::mobs::EntityModelDocument) -> Option<Arc<MobType>> {
-    models.model("minecraft:player#main").map(|model| {
+    // The limbs split at the joint, as `MobTypes` loads them, so a mod can bend them.
+    let load = |key: &str| {
+        let mut part = models.model(key)?;
+        if horizon_client::mobs::bends_limbs(key) {
+            part.split_limbs();
+        }
+        Some(part)
+    };
+    load("minecraft:player#main").map(|model| {
         // PlayerModel's slim arms, for slim skins, and PlayerCapeModel.
         let layers = ["player_slim#main", "player#cape"]
             .into_iter()
             .filter_map(|key| {
-                let model = models.model(&format!("minecraft:{key}"))?;
+                let model = load(&format!("minecraft:{key}"))?;
                 Some((key.to_owned(), Arc::new(model)))
             })
             .collect();
@@ -1125,7 +1133,6 @@ impl Game<'_> {
     /// `extractEntityInInventoryFollowsMouse`: the player in the box
     /// `[x0, x1) x [y0, y1)`, `size` pixels per block, turned toward the
     /// cursor; drawn with a depth buffer and back-face culling.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn draw_player_preview(
         &self,
         batch: &mut HudBatch,
@@ -1368,7 +1375,11 @@ impl Game<'_> {
             .extra
             .slot_stack(horizon_items::equipment::CHEST)
             .filter(|s| chest == Some(&*s.item));
-        let base = horizon_client::mobs::render::base_transform(m, partial, camera);
+        let mut base = horizon_client::mobs::render::base_transform(m, partial, camera);
+        // The wings hang from the shoulders: a body a mod bent carries them on its chest.
+        if let Some(upper) = horizon_client::mobs::render::upper_body(m) {
+            base *= upper;
+        }
         let wearer = Wearer {
             cape: m.cape.as_deref(),
             baby: false,
@@ -1482,7 +1493,6 @@ impl Game<'_> {
     /// elytra (`WingsLayer.getPlayerElytraTexture`). `stack` is the worn
     /// stack when known: an OptiFine CIT elytra rule for it replaces the
     /// texture, the cape's too, as OptiFine's `LayerElytra` does.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn wings_geometry(
         &self,
         mob: Option<&Mob>,
