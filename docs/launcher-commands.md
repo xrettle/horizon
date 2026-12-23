@@ -1048,6 +1048,7 @@ Create a server; with no options it is a new world, survival, normal, 10 players
 - `--offline`: Do not check players' Minecraft accounts (offline mode: anyone can use any name)
 - `--player`: Who may join (repeatable); the first becomes an operator
 - `--version`: The installed version whose programs and game files servers use, if none are set up yet
+- `--engine` (horizon, soulshale): Server software: horizon (default) or soulshale (xrettle/soulshale, accounts off by default)
 - `--accept-eula`: Agree to the Minecraft EULA (https://aka.ms/MinecraftEULA)
 
 MCP: `servers_create`, only when the player asks.
