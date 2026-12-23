@@ -279,6 +279,7 @@ fn chinese_translations_are_complete() {
         "Rust Edition",
         "Rust {rust}",
         "SMP",
+        "Soulshale",
         "WebAssembly",
         "{count} MB",
         "{tps} TPS",
