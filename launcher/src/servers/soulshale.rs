@@ -260,25 +260,24 @@ fn ensure_binary(log: &dyn Fn(String)) -> Result<Meta, Problem> {
     let sums_url = assets
         .iter()
         .find(|a| a["name"].as_str() == Some("SHA256SUMS"))
-        .and_then(|a| a["browser_download_url"].as_str());
+        .and_then(|a| a["browser_download_url"].as_str())
+        .ok_or_else(|| Problem::plain(format!("Soulshale release {tag} is missing SHA256SUMS.")))?;
 
-    let expected_sha = if let Some(url) = sums_url {
-        let bytes = download_bytes(url).map_err(Problem::plain)?;
-        let text = String::from_utf8_lossy(&bytes);
-        find_sha256(&text, &asset_name)
-    } else {
-        None
-    };
+    let sums_bytes = download_bytes(sums_url).map_err(Problem::plain)?;
+    let sums_text = String::from_utf8_lossy(&sums_bytes);
+    let expected = find_sha256(&sums_text, &asset_name).ok_or_else(|| {
+        Problem::plain(format!(
+            "No SHA-256 checksum for {asset_name} in SHA256SUMS for release {tag}."
+        ))
+    })?;
 
     log(format!("Downloading {asset_name} ({tag})…"));
     let bin_bytes = download_bytes(bin_url).map_err(Problem::plain)?;
-    if let Some(expected) = expected_sha {
-        let actual = hex_lower(&Sha256::digest(&bin_bytes));
-        if actual != expected {
-            return Err(Problem::plain(format!(
-                "Soulshale download checksum mismatch for {asset_name} (expected {expected}, got {actual})."
-            )));
-        }
+    let actual = hex_lower(&Sha256::digest(&bin_bytes));
+    if actual != expected {
+        return Err(Problem::plain(format!(
+            "Soulshale download checksum mismatch for {asset_name} (expected {expected}, got {actual})."
+        )));
     }
 
     let root = runtime_dir();
@@ -431,7 +430,7 @@ pub fn create(spec: &NewServer, log: &dyn Fn(String)) -> Result<Entry, Problem> 
     .map_err(|e| undo(Problem::plain(e)))?;
     let entry = Entry {
         name,
-        dir,
+        dir: dir.clone(),
         host: None,
         engine: Engine::Soulshale,
     };
@@ -512,7 +511,23 @@ fn pid_alive(pid: u32) -> bool {
         // SAFETY: kill with signal 0 only checks process existence.
         unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        // shortcut: shells out to tasklist (fine for 1s launcher polling); swap to OpenProcess if polling gets hot.
+        let pid_str = pid.to_string();
+        let Ok(out) = Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid_str}"), "/FO", "CSV", "/NH"])
+            .output()
+        else {
+            return false;
+        };
+        String::from_utf8_lossy(&out.stdout).lines().any(|line| {
+            line.split(',')
+                .nth(1)
+                .is_some_and(|col| col.trim_matches('"') == pid_str)
+        })
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = pid;
         false

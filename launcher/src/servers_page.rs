@@ -130,6 +130,7 @@ pub(super) enum Event {
     },
     Statuses(Vec<(PathBuf, Status)>),
     Line(String),
+    ConsoleLine(String),
     Done(Result<String, Problem>),
     Created(Result<Entry, Problem>),
     Deleted {
@@ -623,6 +624,14 @@ impl Launcher {
                 }
                 true
             }
+            Event::ConsoleLine(line) => {
+                s.log.push_back(line);
+                while s.log.len() > CONSOLE_KEEP {
+                    s.log.pop_front();
+                }
+                s.console_scroll.handle.scroll_to_bottom();
+                true
+            }
             Event::Done(result) => {
                 s.busy = None;
                 s.polled = None;
@@ -781,7 +790,7 @@ impl Launcher {
                 match servers::soulshale::send_command(&dir, &line) {
                     Ok(lines) => {
                         for l in lines {
-                            let _ = tx.send(Event::Line(l));
+                            let _ = tx.send(Event::ConsoleLine(l));
                         }
                     }
                     Err(e) => {
