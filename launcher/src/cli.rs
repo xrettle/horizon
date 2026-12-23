@@ -99,6 +99,9 @@ enum ServersCmd {
         /// The installed version whose programs and game files servers use, if none are set up yet
         #[arg(long)]
         version: Option<String>,
+        /// Server software: horizon (default) or soulshale (xrettle/soulshale, accounts off by default)
+        #[arg(long, default_value = "horizon", value_parser = ["horizon", "soulshale"])]
+        engine: String,
         /// Agree to the Minecraft EULA (https://aka.ms/MinecraftEULA)
         #[arg(long)]
         accept_eula: bool,
@@ -2400,11 +2403,24 @@ fn servers(action: ServersCmd, as_json: bool) -> Result<(), String> {
             max_players,
             open,
             offline,
-            check_accounts: _,
+            check_accounts,
             players,
             version,
+            engine,
             accept_eula,
         } => {
+            let engine = if engine == "soulshale" {
+                servers::Engine::Soulshale
+            } else {
+                servers::Engine::Horizon
+            };
+            let check_accounts = if check_accounts {
+                true
+            } else if offline {
+                false
+            } else {
+                engine.is_horizon()
+            };
             let spec = NewServer {
                 name,
                 world: match copy_world {
@@ -2417,9 +2433,10 @@ fn servers(action: ServersCmd, as_json: bool) -> Result<(), String> {
                 difficulty,
                 max_players,
                 friends_only: !open,
-                check_accounts: !offline,
+                check_accounts,
                 players,
                 eula: accept_eula,
+                engine,
             };
             let tag = backend::resolve_version(version.as_deref()).ok();
             let entry = servers::create(&spec, tag.as_deref(), &|l| eprintln!("{l}"))

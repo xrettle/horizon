@@ -90,6 +90,7 @@ fn a_mutation_keeps_servers_whose_folder_is_missing() {
         name: name.into(),
         dir: dir.join(slug),
         host: None,
+        engine: Engine::Horizon,
     };
     let present = entry("Present", "servers/present");
     fs::create_dir_all(&present.dir).unwrap();
@@ -127,6 +128,7 @@ fn an_unreadable_list_is_not_rewritten() {
         name: "New".into(),
         dir: dir.join("servers/new"),
         host: None,
+        engine: Engine::Horizon,
     };
     let error = add_in(&file, entry).unwrap_err();
     assert!(error.contains("servers.json"), "{error}");

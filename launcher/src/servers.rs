@@ -28,6 +28,25 @@ pub const EULA_URL: &str = "https://aka.ms/MinecraftEULA";
 
 // ----- The list of servers -----------------------------------------------------------------------
 
+/// Which server software runs a hosted server folder.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Engine {
+    #[default]
+    Horizon,
+    Soulshale,
+}
+
+impl Engine {
+    pub fn is_horizon(&self) -> bool {
+        matches!(self, Self::Horizon)
+    }
+
+    pub fn is_soulshale(&self) -> bool {
+        matches!(self, Self::Soulshale)
+    }
+}
+
 /// One server the launcher knows: its name and its folder, on this computer or on `host`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Entry {
@@ -37,6 +56,9 @@ pub struct Entry {
     /// `dir` is then the folder there ([`remote`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
+    /// The server software (`horizon` by default for existing entries, or `soulshale`).
+    #[serde(default, skip_serializing_if = "Engine::is_horizon")]
+    pub engine: Engine,
 }
 
 impl Entry {
@@ -51,10 +73,15 @@ impl Entry {
 
 #[path = "servers/remote.rs"]
 pub mod remote;
+#[path = "servers/soulshale.rs"]
+pub mod soulshale;
 
-/// The game mode a server's `server.toml` sets (`[world] game_mode`), read from the file
-/// without asking `horizon-server`: the Servers page's list says it for each stopped server.
+/// The game mode a server sets, read from `server.toml` (Horizon) or `server.properties` (Soulshale)
+/// without asking the server process.
 pub fn game_mode(dir: &Path) -> Option<String> {
+    if soulshale::is_soulshale(dir) {
+        return soulshale::game_mode(dir);
+    }
     let text = fs::read_to_string(dir.join("server.toml")).ok()?;
     let config: toml::Value = toml::from_str(&text).ok()?;
     config
@@ -166,7 +193,7 @@ fn trash_stopped_server(
         .map_err(|e| e.to_string())?
         .file_type()
         .is_symlink()
-        || !dir.join("server.toml").is_file()
+        || (!dir.join("server.toml").is_file() && !soulshale::is_soulshale(dir))
     {
         return Err("This is not a server folder.".into());
     }
@@ -975,6 +1002,8 @@ pub struct NewServer {
     /// Who may join first (whitelisted), and the first of them becomes an operator.
     pub players: Vec<String>,
     pub eula: bool,
+    /// Server software (`Horizon` by default, or `Soulshale`).
+    pub engine: Engine,
 }
 
 impl Default for NewServer {
@@ -991,6 +1020,7 @@ impl Default for NewServer {
             check_accounts: true,
             players: Vec::new(),
             eula: false,
+            engine: Engine::Horizon,
         }
     }
 }
@@ -1129,6 +1159,9 @@ pub fn settings_args(spec: &NewServer, panel_port: u16) -> Vec<String> {
 /// Creates a server: its folder, the world (a copy when asked), `init` and the settings, then adds it to
 /// the list. `tag` is the installed version whose programs and game files it uses when none are set up.
 pub fn create(spec: &NewServer, tag: Option<&str>, log: &dyn Fn(String)) -> Result<Entry, Problem> {
+    if spec.engine.is_soulshale() {
+        return soulshale::create(spec, log);
+    }
     if !spec.eula {
         return Err(Problem {
             message: "Running a server needs your agreement to the Minecraft EULA.".into(),
@@ -1191,6 +1224,7 @@ pub fn create(spec: &NewServer, tag: Option<&str>, log: &dyn Fn(String)) -> Resu
         name,
         dir: dir.clone(),
         host: None,
+        engine: Engine::Horizon,
     };
     add(entry.clone()).map_err(|e| undo(Problem::plain(e)))?;
     Ok(entry)
@@ -1226,6 +1260,9 @@ fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
 /// The settings, as `horizon-server config --json` prints them (`None` before `init`, or from a
 /// `horizon-server` older than the command).
 pub fn config(dir: &Path) -> Option<Value> {
+    if soulshale::is_soulshale(dir) {
+        return soulshale::config(dir);
+    }
     if !dir.join("server.toml").is_file() {
         return None;
     }
@@ -1247,6 +1284,9 @@ pub struct Applied {
 /// Changes settings through `horizon-server config set` (checked there; nothing is written if one is
 /// wrong).
 pub fn set_config(dir: &Path, changes: &[(&str, String)]) -> Result<Applied, Problem> {
+    if soulshale::is_soulshale(dir) {
+        return soulshale::set_config(dir, changes);
+    }
     let pairs: Vec<String> = changes.iter().map(|(k, v)| format!("{k}={v}")).collect();
     let mut args = vec!["config", "set"];
     args.extend(pairs.iter().map(String::as_str));
@@ -1516,6 +1556,9 @@ impl Status {
 
 /// The status of the server in `dir`: what its API says, or stopped.
 pub fn status(dir: &Path) -> Status {
+    if soulshale::is_soulshale(dir) {
+        return soulshale::status(dir);
+    }
     Api::open(dir)
         .and_then(|api| api.status())
         .unwrap_or_else(Status::stopped)

@@ -115,6 +115,12 @@ impl Launcher {
                 .map_or(String::new(), |(_, l)| tr(l).to_string())
         };
         let rules = [
+            tr(if c.engine.is_soulshale() {
+                "Soulshale"
+            } else {
+                "Horizon"
+            })
+            .to_string(),
             label(&MODES, c.mode),
             label(&DIFFICULTIES, c.difficulty),
             trf(
@@ -221,6 +227,7 @@ impl Launcher {
         let icons = c.icons.clone();
         let (mode, difficulty, max) = (c.mode, c.difficulty, c.max_players);
         let (friends_only, check, friends) = (c.friends_only, c.check_accounts, c.friends.clone());
+        let engine = c.engine;
         let creating = self.servers.creating;
         // The mockup's `clamp(1.6rem, 2.4vw, 2.1rem)`.
         let size = (self.window_width * 0.024).clamp(25.6, 33.6);
@@ -542,6 +549,34 @@ impl Launcher {
                     .on_click(set(cx, |c| c.check_accounts = !c.check_accounts)),
             );
 
+        let engine_choice = div()
+            .flex()
+            .gap(px(10.))
+            .child(
+                card(
+                    "create-engine-horizon",
+                    engine.is_horizon(),
+                    tr("Horizon").into(),
+                    tr("Uses Horizon's built-in server program").to_string(),
+                )
+                .on_click(set(cx, |c| {
+                    c.engine = servers::Engine::Horizon;
+                    c.check_accounts = true;
+                })),
+            )
+            .child(
+                card(
+                    "create-engine-soulshale",
+                    engine.is_soulshale(),
+                    tr("Soulshale").into(),
+                    tr("Fast Rust server (xrettle/soulshale); accounts off by default").to_string(),
+                )
+                .on_click(set(cx, |c| {
+                    c.engine = servers::Engine::Soulshale;
+                    c.check_accounts = false;
+                })),
+            );
+
         let body = div()
             .id("create-body")
             .flex()
@@ -557,6 +592,7 @@ impl Launcher {
                 None,
                 self.field(Field::Name, "My server", 400., cx).w_full(),
             ))
+            .child(section(tr("Server software").into(), None, engine_choice))
             .child(world)
             .child(section(tr("Game mode").into(), None, modes))
             .child(numbers)

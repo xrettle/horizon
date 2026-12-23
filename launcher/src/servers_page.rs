@@ -175,6 +175,8 @@ pub(super) struct Create {
     /// The glass dialog's friends let in, the first an operator (the light one types them in
     /// `Field::Players`).
     friends: Vec<String>,
+    /// Server software chosen in the dialog (`Horizon` or `Soulshale`).
+    engine: servers::Engine,
 }
 
 /// What the sidebar shows of the Servers page: its list once the page has read it, and whether
@@ -545,6 +547,17 @@ impl Launcher {
                     0
                 };
                 std::thread::spawn(move || {
+                    if servers::soulshale::is_soulshale(&dir) {
+                        let status = servers::soulshale::status(&dir);
+                        let logs = servers::soulshale::logs(&dir, since);
+                        let _ = tx.send(Event::Polled {
+                            dir,
+                            seq,
+                            status: Box::new(status),
+                            logs,
+                        });
+                        return;
+                    }
                     let api = servers::Api::open(&dir);
                     let status = api
                         .as_ref()
@@ -707,19 +720,22 @@ impl Launcher {
         };
         let tx = self.servers.tx.clone();
         std::thread::spawn(move || {
-            let on = servers::Api::open(&dir)
-                .and_then(|a| a.command("gamerule pvp").ok())
-                .and_then(|out| {
-                    let text = out.join(" ");
-                    let text = text.trim_end();
-                    if text.ends_with("true") {
-                        Some(true)
-                    } else if text.ends_with("false") {
-                        Some(false)
-                    } else {
-                        None
-                    }
-                });
+            let out = if servers::soulshale::is_soulshale(&dir) {
+                servers::soulshale::send_command(&dir, "gamerule pvp").ok()
+            } else {
+                servers::Api::open(&dir).and_then(|a| a.command("gamerule pvp").ok())
+            };
+            let on = out.and_then(|out| {
+                let text = out.join(" ");
+                let text = text.trim_end();
+                if text.ends_with("true") {
+                    Some(true)
+                } else if text.ends_with("false") {
+                    Some(false)
+                } else {
+                    None
+                }
+            });
             let _ = tx.send(Event::Pvp(on));
         });
     }
@@ -761,6 +777,19 @@ impl Launcher {
         self.servers.log.push_back(format!("> {line}"));
         self.servers.console_scroll.handle.scroll_to_bottom();
         std::thread::spawn(move || {
+            if servers::soulshale::is_soulshale(&dir) {
+                match servers::soulshale::send_command(&dir, &line) {
+                    Ok(lines) => {
+                        for l in lines {
+                            let _ = tx.send(Event::Line(l));
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Event::Failed(e.message));
+                    }
+                }
+                return;
+            }
             let result = servers::Api::open(&dir)
                 .ok_or_else(|| "The server isn't running.".to_string())
                 .and_then(|a| a.command(&line));
@@ -781,6 +810,9 @@ impl Launcher {
         self.servers.restart_needed.clear();
         let tx = self.tx.clone();
         self.server_job("Starting", move |log| {
+            if servers::soulshale::is_soulshale(&dir) {
+                return servers::soulshale::start(&dir, log).map(|_| String::new());
+            }
             if let Some(api) = servers::Api::open(&dir) {
                 if let Ok(status) = api.call("GET", "/api/v1/status", None) {
                     if status["phase"] == "stopped"
@@ -800,6 +832,9 @@ impl Launcher {
             return;
         };
         self.server_job("Stopping", move |log| {
+            if servers::soulshale::is_soulshale(&dir) {
+                return servers::soulshale::stop(&dir).map(|_| String::new());
+            }
             // The running server's API first; when it can't be reached or refuses, the CLI,
             // whose error is the job's.
             let via_api = servers::Api::open(&dir)
@@ -817,6 +852,10 @@ impl Launcher {
         };
         let tx = self.tx.clone();
         self.server_job("Restarting", move |log| {
+            if servers::soulshale::is_soulshale(&dir) {
+                servers::soulshale::stop(&dir)?;
+                return servers::soulshale::start(&dir, log).map(|_| String::new());
+            }
             // The running server's API first; when it can't be reached or refuses, the CLI,
             // whose error is the job's.
             let via_api = servers::Api::open(&dir)
@@ -958,6 +997,7 @@ impl Launcher {
             friends,
             details,
             icons: HashMap::new(),
+            engine: servers::Engine::Horizon,
         });
     }
 
@@ -1004,6 +1044,7 @@ impl Launcher {
             check_accounts: c.check_accounts,
             players,
             eula: c.eula,
+            engine: c.engine,
         };
         let tag = self.selected().cloned();
         let tx = self.servers.tx.clone();
@@ -1540,6 +1581,7 @@ impl Launcher {
                     name,
                     dir,
                     host: None,
+                    engine: servers::Engine::Horizon,
                 };
                 servers::add(entry.clone()).map_err(Problem::plain)?;
                 Ok(entry)
@@ -2506,6 +2548,11 @@ impl Launcher {
                 .into_any_element(),
             _ => disabled(switch("pvp", true, &t)).into_any_element(),
         };
+        let is_soulshale = self
+            .servers
+            .open
+            .as_deref()
+            .is_some_and(servers::soulshale::is_soulshale);
         let accounts = self
             .servers
             .shown_bool("server", "online_mode")
@@ -2513,6 +2560,16 @@ impl Launcher {
         let accounts_switch = switch("online-mode", accounts, &t)
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.set_setting("server.online_mode", (!accounts).to_string());
+                cx.notify();
+            }))
+            .into_any_element();
+        let cheats = self
+            .servers
+            .shown_bool("server", "allow_cheats")
+            .unwrap_or(true);
+        let cheats_switch = switch("allow-cheats", cheats, &t)
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.set_setting("server.allow_cheats", (!cheats).to_string());
                 cx.notify();
             }))
             .into_any_element();
@@ -2619,6 +2676,17 @@ impl Launcher {
                 "server.online_mode",
                 accounts_switch,
             ))
+            .when(is_soulshale, |d| {
+                d.child(self.setting_row_key(
+                    "Allow cheats",
+                    format!(
+                        "{} {later}",
+                        tr("Lets players switch game mode, change difficulty, and use helper commands.")
+                    ),
+                    "server.allow_cheats",
+                    cheats_switch,
+                ))
+            })
             .child(self.background_row(cx))
             .child(self.delete_server_section(status, cx));
         div()
